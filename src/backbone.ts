@@ -13,7 +13,7 @@
 //   x += int8(attn) · Wo;  h = RMSNorm(x);  x += int8(silu(int8(h) · Wgate) · (int8(h) · Wup)) · Wdown
 // then out = RMSNorm(x).
 
-import { f, floats, int8Linear, int8s, linearScratch, packLinear, rmsNorm, type Int8Weights, type Linear } from './layers';
+import { f, floats, int8Linear, int8s, packLinear, rmsNorm, type Int8Weights, type Linear } from './layers';
 import { readNodes, readTensors, type OnnxTensor } from './onnx';
 import { SimdArena } from './simd';
 
@@ -58,7 +58,6 @@ export class BackboneDecoder {
   private readonly head: Float32Array;
   private readonly cos: Float32Array;
   private readonly sin: Float32Array;
-  private readonly scratch: { q16: Int16Array; acc: Int32Array };
   private readonly cap: number;
 
   private constructor(
@@ -72,18 +71,18 @@ export class BackboneDecoder {
     this.H = heads * headDim;
     const ff = layers[0].down.k;
     this.cap = shape.maxPositions;
-    this.x = new Float32Array(this.H);
-    this.h = new Float32Array(this.H);
-    this.qkv = new Float32Array((heads + 2 * kvHeads) * headDim);
-    this.attn = new Float32Array(this.H);
-    this.gu = new Float32Array(2 * ff);
-    this.m = new Float32Array(ff);
+    // In the arena, for its kernels.
+    this.x = arena.alloc(this.H);
+    this.h = arena.alloc(this.H);
+    this.qkv = arena.alloc((heads + 2 * kvHeads) * headDim);
+    this.attn = arena.alloc(this.H);
+    this.gu = arena.alloc(2 * ff);
+    this.m = arena.alloc(ff);
     this.q = new Float32Array(headDim);
-    this.scores = new Float32Array(roundUp16(this.cap));
+    this.scores = arena.alloc(roundUp16(this.cap));
     this.head = new Float32Array(headDim);
     this.cos = new Float32Array(headDim);
     this.sin = new Float32Array(headDim);
-    this.scratch = linearScratch(1, Math.max(this.H, ff), Math.max(this.qkv.length, 2 * ff));
   }
 
   /**
@@ -127,7 +126,9 @@ export class BackboneDecoder {
     const cacheFloats = 2 * L * kvHeads * maxPositions * headDim;
     const ff = weights[0].gate.n;
     const H = heads * headDim;
-    const arena = new SimdArena(weightBytes + cacheFloats * 4 + 2 * L * 16, {
+    const scaleFloats = weights.reduce((n, w) => n + Object.values(w).reduce((s, m) => s + m.n + 4, 0), 0);
+    const scratchFloats = 4 * heads * headDim + (heads + 2 * kvHeads) * headDim + 3 * weights[0].gate.n + roundUp16(maxPositions) + 64;
+    const arena = new SimdArena(weightBytes + (cacheFloats + scaleFloats + scratchFloats) * 4 + 2 * L * 16 + 16 * 16, {
       h: Math.max(roundUp16(maxPositions), headDim),
       maxRows: Math.max(maxPositions, headDim),
       maxK: Math.max(H, ff),
@@ -188,7 +189,7 @@ export class BackboneDecoder {
   /** One step: `input` (the next position's embedding, H floats) → its hidden state, into `out`. */
   step(input: Float32Array, out: Float32Array): void {
     const { heads, kvHeads, headDim } = this.shape;
-    const { H, x, h, qkv, attn, gu, m, arena, scratch, cap } = this;
+    const { H, x, h, qkv, attn, gu, m, arena, cap } = this;
     const pos = this.length;
     if (pos >= cap) throw new Error('backbone: cache full');
     const half = headDim / 2;
@@ -208,7 +209,7 @@ export class BackboneDecoder {
 
     for (const layer of this.layers) {
       rmsNorm(x, 0, H, layer.inNorm, h, 0);
-      int8Linear(arena, layer.qkv, h, 1, qkv, scratch);
+      int8Linear(arena, layer.qkv, h, 1, qkv);
       for (let i = 0; i < heads; i++) {
         rmsNorm(qkv, i * headDim, headDim, layer.qNorm, qkv, i * headDim);
         this.rotate(qkv, i * headDim);
@@ -225,26 +226,18 @@ export class BackboneDecoder {
         for (let d = 0; d < headDim; d++) this.q[d] = f(f(qkv[i * headDim + d] * s) * s);
         const scores = this.scores;
         arena.matvec(layer.keys, kv * cap * headDim, seen, headDim, this.q, 0, scores);
-        let max = -Infinity;
-        for (let j = 0; j < seen; j++) if (scores[j] > max) max = scores[j];
-        let sum = 0;
-        for (let j = 0; j < seen; j++) sum += scores[j] = f(Math.exp(scores[j] - max));
-        for (let j = 0; j < seen; j++) scores[j] = f(scores[j] / sum);
-        scores.fill(0, seen, width);
+        scores.fill(-Infinity, seen, width);
+        arena.softmax(scores, 1, width, width); // the padding (to 16) comes out as ~0
         arena.matvec(layer.values, kv * headDim * cap, headDim, width, scores, 0, this.head, cap);
         attn.set(this.head, i * headDim);
       }
-      int8Linear(arena, layer.o, attn, 1, h, scratch);
+      int8Linear(arena, layer.o, attn, 1, h);
       for (let i = 0; i < H; i++) x[i] = f(x[i] + h[i]);
 
       rmsNorm(x, 0, H, layer.postNorm, h, 0);
-      int8Linear(arena, layer.gu, h, 1, gu, scratch);
-      const ff = layer.down.k;
-      for (let j = 0; j < ff; j++) {
-        const g = gu[j];
-        m[j] = f(f(g * f(1 / (1 + Math.exp(-g)))) * gu[ff + j]);
-      }
-      int8Linear(arena, layer.down, m, 1, h, scratch);
+      int8Linear(arena, layer.gu, h, 1, gu);
+      arena.siluMul(gu, layer.down.k, m);
+      int8Linear(arena, layer.down, m, 1, h);
       for (let i = 0; i < H; i++) x[i] = f(x[i] + h[i]);
     }
     rmsNorm(x, 0, H, this.finalNorm, out, 0);

@@ -59,13 +59,13 @@ export interface Int8Weights {
   scale: Float32Array;
 }
 
-/** Matrices that read the same input, side by side (n added up), packed into `arena`. */
+/** Matrices that read the same input, side by side (n added up), packed into `arena` with their scales. */
 export function packLinear(arena: SimdArena, parts: Int8Weights[]): Linear {
   const k = parts[0].k;
   if (parts.some((p) => p.k !== k)) throw new Error('layers: matrices to join must have the same rows');
   const n = parts.reduce((s, p) => s + p.n, 0);
   let w = parts[0].w;
-  const scale = new Float32Array(n);
+  const scale = arena.alloc(n);
   if (parts.length > 1) {
     w = new Int8Array(k * n);
     let col = 0;
@@ -82,24 +82,23 @@ export function packLinear(arena: SimdArena, parts: Int8Weights[]): Linear {
   return { k, n, w: arena.packInt8(w, k, n), scale };
 }
 
-/** Scratch for int8Linear: quantized inputs and int32 sums, for `rows` rows of up to k in / n out. */
-export function linearScratch(rows: number, maxK: number, maxN: number) {
-  return { q16: new Int16Array(rows * maxK), acc: new Int32Array(maxN) };
+/**
+ * `L` applied to `rows` rows of `input` (quantized together, as one tensor), into `out`:
+ * quantize, then qgemv each row, then sum · (scale · column scale). In the arena's qlinear
+ * kernel (one call); `int8LinearJs` is the same in JavaScript, for the tests.
+ */
+export function int8Linear(arena: SimdArena, L: Linear, input: Float32Array, rows: number, out: Float32Array): void {
+  arena.qlinear(input, rows, L, out);
 }
 
-/** `L` applied to `rows` rows of `input` (quantized together, as one tensor), into `out`. */
-export function int8Linear(
-  arena: SimdArena,
-  L: Linear,
-  input: Float32Array,
-  rows: number,
-  out: Float32Array,
-  scratch: { q16: Int16Array; acc: Int32Array },
-): void {
-  const scale = quantize(input, rows * L.k, scratch.q16);
+/** int8Linear step by step in JavaScript (quantize, qgemv, scale): what the kernel must equal. */
+export function int8LinearJs(arena: SimdArena, L: Linear, input: Float32Array, rows: number, out: Float32Array): void {
+  const q16 = new Int16Array(rows * L.k);
+  const acc = new Int32Array(L.n);
+  const scale = quantize(input, rows * L.k, q16);
   for (let r = 0; r < rows; r++) {
-    arena.qgemv(scratch.q16.subarray(r * L.k, (r + 1) * L.k), L.w, L.k, L.n, scratch.acc);
-    for (let j = 0; j < L.n; j++) out[r * L.n + j] = f(f(scratch.acc[j]) * f(scale * L.scale[j]));
+    arena.qgemv(q16.subarray(r * L.k, (r + 1) * L.k), L.w, L.k, L.n, acc);
+    for (let j = 0; j < L.n; j++) out[r * L.n + j] = f(f(acc[j]) * f(scale * L.scale[j]));
   }
 }
 

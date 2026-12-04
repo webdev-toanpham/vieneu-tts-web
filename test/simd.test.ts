@@ -121,3 +121,34 @@ describe('SimdArena fp32 kernels', () => {
     expect(worst).toBeLessThan(1e-6);
   });
 });
+
+describe('SimdArena qlinear and silu_mul', () => {
+  it('quantizes, multiplies and scales as int8LinearJs does, bit for bit', async () => {
+    const { packLinear, int8LinearJs } = await import('../src/layers');
+    const [k, n, rows] = [768, 2304, 2];
+    const arena = new SimdArena(k * n + 2 * n * 4 + (rows * (k + n) * 4) * 2 + 256, { maxK: k, maxN: n });
+    const w = Int8Array.from({ length: k * n }, (_, i) => ((i * 2654435761) >>> 24) - 128);
+    const scale = Float32Array.from({ length: n }, (_, j) => 0.001 + (j % 7) * 0.0003);
+    const L = packLinear(arena, [{ k, n, w, scale }]);
+    const x = arena.alloc(rows * k);
+    x.forEach((_, i) => (x[i] = Math.sin(i * 0.731) * 3 - 0.4));
+    const got = arena.alloc(rows * n);
+    const want = arena.alloc(rows * n);
+    arena.qlinear(x, rows, L, got);
+    int8LinearJs(arena, L, x, rows, want);
+    expect(got).toEqual(want);
+  });
+
+  it('applies silu(gate) · up', () => {
+    const n = 64;
+    const arena = new SimdArena(n * 3 * 4 + 64);
+    const src = arena.alloc(2 * n);
+    const dst = arena.alloc(n);
+    src.forEach((_, i) => (src[i] = (i < n ? (i - 32) / 3 : Math.cos(i))));
+    arena.siluMul(src, n, dst);
+    for (let j = 0; j < n; j++) {
+      const g = src[j];
+      expect(dst[j]).toBeCloseTo((g / (1 + Math.exp(-g))) * src[n + j], 5);
+    }
+  });
+});

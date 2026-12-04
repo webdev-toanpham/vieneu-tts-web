@@ -22,7 +22,7 @@ import { ChunkJoiner, GAP_SILENCE, maxExpectedFrames, normalizeToChunks, phonemi
 import { PhonemeTokenizer } from './tokenizer';
 import { Embedder, RepetitionWindow, SAMPLING, headsFromNpz, readNpz, sample, speakerAnchor, type Heads, type VoicePreset } from './model';
 import { AcousticDecoder } from './acoustic';
-import { CodecWorker, LocalCodec, type Codec, type CodecSpec } from './codec';
+import { CodecWorker, LocalCodec, type Codec, type CodecSpec, type Decoded } from './codec';
 import { MossDecoder } from './moss';
 import { BackboneDecoder } from './backbone';
 import { SimdArena } from './simd';
@@ -43,6 +43,8 @@ const MAX_FRAMES = 300;
  * audio is the same, and each call's working memory grows with it (~60 MB more at 25).
  */
 const CODEC_GROUP = 10;
+/** A chunk's first group: smaller, for its first audio sooner (the codec's per-frame cost is the same). */
+const FIRST_GROUP = 4;
 
 const presets = voicesJson.presets as Record<string, VoicePreset>;
 const tokenizer = new PhonemeTokenizer(tokenizerJson);
@@ -268,6 +270,39 @@ class Laps {
 /** Each chunk's audio is a stream of the codec's: decoded from a fresh state. */
 let codecStreams = 0;
 
+/**
+ * A sentence's audio, in order: the codec's results and the joiner's chunk boundaries, each
+ * run once the ones before it have. The codec in its own worker decodes behind the
+ * generation, which goes on meanwhile, to the next chunk too.
+ */
+class AudioQueue {
+  private chain: Promise<void> = Promise.resolve();
+  /** Decodes asked and not back yet. */
+  outstanding = 0;
+
+  /** `step` once all before it have run. */
+  then(step: () => void | Promise<void>): void {
+    this.chain = this.chain.then(step);
+    this.chain.catch(() => undefined); // seen by done()
+  }
+
+  /** A decode asked of the codec: its audio goes to `onAudio` in turn. */
+  decoded(result: Promise<Decoded>, onAudio: (d: Decoded) => void): void {
+    this.outstanding++;
+    result.catch(() => undefined); // seen in turn
+    this.then(async () => {
+      const d = await result;
+      this.outstanding--;
+      onAudio(d);
+    });
+  }
+
+  /** Everything queued so far has run (rejects if a step failed). */
+  done(): Promise<void> {
+    return this.chain;
+  }
+}
+
 /** Lets queued events (the codec worker's audio) be handled: the frame loop never waits otherwise. */
 const yieldChannel = new MessageChannel();
 const yielded: Array<() => void> = [];
@@ -286,6 +321,7 @@ async function generate(
   maxFrames: number,
   check: () => void,
   laps: Laps,
+  queue: AudioQueue,
   onAudio: (audio: Float32Array) => void,
 ): Promise<void> {
   const { embedder } = voice;
@@ -315,22 +351,16 @@ async function generate(
   // generated, and the audio comes back in order; in this one, it decodes in between.
   const stream = ++codecStreams;
   let pending: number[][] = [];
-  let outstanding = 0;
-  let audioDone: Promise<void> = Promise.resolve();
+  let groups = 0;
   const decodePending = async () => {
-    const decoded = m.codec.decode(stream, Int32Array.from(pending.flat()));
-    pending = [];
-    outstanding++;
-    decoded.catch(() => undefined); // seen in order, below
-    audioDone = audioDone.then(async () => {
-      const { audio, ms } = await decoded;
-      outstanding--;
+    queue.decoded(m.codec.decode(stream, Int32Array.from(pending.flat())), ({ audio, ms }) => {
       laps.stats.codecMs += ms;
       onAudio(audio);
     });
-    audioDone.catch(() => undefined); // awaited at the end of the chunk
+    pending = [];
+    groups++;
     if (!m.codec.parallel) {
-      await audioDone;
+      await queue.done();
       laps.skip();
     }
   };
@@ -338,7 +368,7 @@ async function generate(
   for (let f = 0; f < maxFrames; f++) {
     check();
     // Audio decoded meanwhile goes on to the page now, not at the end of the chunk.
-    if (outstanding) await yieldToEvents();
+    if (queue.outstanding) await yieldToEvents();
     // One frame: the acoustic decoder reads the backbone's state plus <speech start>, then
     // feeds back each code it picks; 16 codes, one per codebook.
     tok.set(h, 0);
@@ -375,12 +405,11 @@ async function generate(
       m.backbone.step(slot, h);
       laps.lap('backboneMs');
     }
-    if (pending.length >= CODEC_GROUP || eos) await decodePending();
+    // A smaller first group: the chunk's first audio sooner.
+    if (pending.length >= (groups ? CODEC_GROUP : FIRST_GROUP) || eos) await decodePending();
     if (eos) break;
   }
   if (pending.length) await decodePending();
-  await audioDone;
-  laps.skip();
 }
 
 /**
@@ -391,14 +420,19 @@ async function speak(m: Model, text: string, voiceName: string, check: () => voi
   const voice = voiceFor(m, voiceName);
   const [chunks, gaps] = normalizeToChunks(text, m.g2p);
   const joiner = new ChunkJoiner(SAMPLE_RATE, emit);
+  const queue = new AudioQueue();
   for (const [i, chunk] of chunks.entries()) {
     const phonemes = phonemize(chunk, m.g2p);
     const ids = tokenizer.encode(phonemes);
     if (!ids.length) continue;
-    joiner.startChunk(GAP_SILENCE[gaps[i - 1] ?? 'sentence']);
-    await generate(m, voice, ids, Math.min(MAX_FRAMES, maxExpectedFrames(phonemes)), check, laps, (audio) => joiner.push(audio));
-    joiner.endChunk();
+    const pause = GAP_SILENCE[gaps[i - 1] ?? 'sentence'];
+    queue.then(() => joiner.startChunk(pause));
+    await generate(m, voice, ids, Math.min(MAX_FRAMES, maxExpectedFrames(phonemes)), check, laps, queue, (audio) => joiner.push(audio));
+    // The next chunk's prompt is read while the codec finishes this one.
+    queue.then(() => joiner.endChunk());
   }
+  await queue.done();
+  laps.skip();
   // Nothing to say (punctuation only): a moment of silence, so reading moves on.
   if (!joiner.length) emit(new Float32Array(SAMPLE_RATE / 5));
 }

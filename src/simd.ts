@@ -142,17 +142,21 @@ const F32 = 0x7d;
 const fconst = (v: number) => simd(0x0c, ...new Uint8Array(new Float32Array([v, v, v, v]).buffer));
 const iconst = (v: number) => simd(0x0c, ...new Uint8Array(new Int32Array([v, v, v, v]).buffer));
 const v128Splat32 = (offset: number) => simd(0x09, 2, ...uleb(offset)); // v128.load32_splat
-const [F32X4_SUB, F32X4_DIV, F32X4_MAX, F32X4_ABS, F32X4_NEAREST] = [simd(0xe5), simd(0xe7), simd(0xe9), simd(0xe0), simd(0x6a)];
+const [F32X4_SUB, F32X4_DIV, F32X4_MIN, F32X4_MAX, F32X4_ABS, F32X4_NEAREST] = [simd(0xe5), simd(0xe7), simd(0xe8), simd(0xe9), simd(0xe0), simd(0x6a)];
 const [I32X4_TRUNC, I32X4_SHL, V128_AND, V128_XOR, F32X4_SPLAT] = [simd(0xf8), simd(0xab), simd(0x4e), simd(0x51), simd(0x13)];
-const F32_MAX = [0x97];
+const [F32_MIN, F32_MAX, F32_SUB, F32_DIV, F32_EQ, F32_NEAREST, SELECT] = [[0x96], [0x97], [0x93], [0x95], [0x5b], [0x90], [0x1b]];
+const [I32_AND, I32_OR, I32_SHR_U, CALL] = [[0x71], [0x72], [0x76], 0x10];
+const f32c = (v: number) => [0x43, ...new Uint8Array(new Float32Array([v]).buffer)];
+const [I32X4_SPLAT, F32X4_CONVERT] = [simd(0x11), simd(0xfa)];
+const ilane = (l: number) => simd(0x1b, l); // i32x4.extract_lane
 
 /**
- * exp of the f32x4 in local `x` (≤ 0 here: softmax, erf), left on the stack, Cephes' expf:
- * x = n·ln2 + r, e^r by a degree-6 polynomial, 2^n built in the exponent bits. `t` and `n`
- * are scratch v128 locals. Below -87.3 it gives ~1e-38 rather than 0.
+ * exp of the f32x4 in local `x`, left on the stack, Cephes' expf: x = n·ln2 + r, e^r by a
+ * degree-6 polynomial, 2^n built in the exponent bits. `t` and `n` are scratch v128 locals.
+ * x is held to [-87.3, 88.4]: ~1e-38 rather than 0 below, ~2.6e38 rather than ∞ above.
  */
 const vexp = (x: number, t: number, n: number) => [
-  ...get(x), ...fconst(-87.33654), ...F32X4_MAX, ...set(x),
+  ...get(x), ...fconst(-87.33654), ...F32X4_MAX, ...fconst(88.37626), ...F32X4_MIN, ...set(x),
   ...get(x), ...fconst(1.44269504088896341), ...F32X4_MUL, ...F32X4_NEAREST, ...set(n), // n (as float)
   ...get(x), ...get(n), ...fconst(0.693359375), ...F32X4_MUL, ...F32X4_SUB, ...get(n), ...fconst(-2.12194440e-4), ...F32X4_MUL, ...F32X4_SUB, ...set(x), // r
   ...fconst(1.9875691500e-4), ...get(x), ...F32X4_MUL, ...fconst(1.3981999507e-3), ...F32X4_ADD,
@@ -303,19 +307,128 @@ const geluBody = [
   ...END,
 ];
 
+// qlinear(x, rows, k, w, n, wscale, out, pairs, acc): out = int8(x) · w, the whole of x (rows
+// × k floats) quantized at once like DynamicQuantizeLinear (uint8, one scale and zero point,
+// rounding half to even), each row multiplied by qgemv, the int32 sums scaled back: sum ·
+// (scale · wscale[j]). `pairs` and `acc` are qgemv's scratch. k % 4 == 0, n % 16 == 0.
+const [QLX, QLROWS, QLK, QLW, QLN, QLWS, QLOUT, QLPAIRS, QLACC] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+const [QP, QEND, QR, QPP, QROWX, QOUTP] = [9, 10, 11, 12, 13, 14];
+const [QMIN, QMAX, QSCALE, QZP] = [15, 16, 17, 18];
+const [QVA, QVB, QVS, QVZ, QVQ] = [19, 20, 21, 22, 23];
+const pairOf = (a: number, b: number) => [...get(QVQ), ...ilane(a), ...i32(0xffff), ...I32_AND, ...get(QVQ), ...ilane(b), ...i32(16), ...SHL, ...I32_OR, ...I32X4_SPLAT];
+const qlinearBody = [
+  ...vec([
+    [6, I32],
+    [4, F32],
+    [5, V128],
+  ]),
+  // the range of x, zero included
+  ...V128_ZERO, ...set(QVA), ...V128_ZERO, ...set(QVB),
+  ...get(QLX), ...set(QP),
+  ...get(QLX), ...get(QLROWS), ...get(QLK), ...MUL, ...i32(4), ...MUL, ...ADD, ...set(QEND),
+  ...BLOCK,
+  ...LOOP,
+  ...get(QP), ...get(QEND), ...GE_U, ...brIf(1),
+  ...get(QVA), ...get(QP), ...v128Load(0), ...F32X4_MIN, ...set(QVA),
+  ...get(QVB), ...get(QP), ...v128Load(0), ...F32X4_MAX, ...set(QVB),
+  ...get(QP), ...i32(16), ...ADD, ...set(QP),
+  ...br(0),
+  ...END,
+  ...END,
+  ...get(QVA), ...lane(0), ...get(QVA), ...lane(1), ...F32_MIN, ...get(QVA), ...lane(2), ...get(QVA), ...lane(3), ...F32_MIN, ...F32_MIN, ...set(QMIN),
+  ...get(QVB), ...lane(0), ...get(QVB), ...lane(1), ...F32_MAX, ...get(QVB), ...lane(2), ...get(QVB), ...lane(3), ...F32_MAX, ...F32_MAX, ...set(QMAX),
+  // scale = (max - min) / 255 (1 if they are equal); zero point = round(clamp(-min / scale))
+  ...f32c(1), ...get(QMAX), ...get(QMIN), ...F32_SUB, ...f32c(255), ...F32_DIV, ...get(QMAX), ...get(QMIN), ...F32_EQ, ...SELECT, ...set(QSCALE),
+  ...f32c(0), ...get(QMIN), ...get(QSCALE), ...F32_DIV, ...F32_SUB, ...f32c(0), ...F32_MAX, ...f32c(255), ...F32_MIN, ...F32_NEAREST, ...set(QZP),
+  ...get(QSCALE), ...F32X4_SPLAT, ...set(QVS),
+  ...get(QZP), ...F32X4_SPLAT, ...set(QVZ),
+  // row by row: quantize into pairs, qgemv, scale back
+  ...i32(0), ...set(QR),
+  ...get(QLX), ...set(QROWX),
+  ...get(QLOUT), ...set(QOUTP),
+  ...BLOCK,
+  ...LOOP,
+  ...get(QR), ...get(QLROWS), ...GE_U, ...brIf(1),
+  ...get(QROWX), ...set(QP),
+  ...get(QROWX), ...get(QLK), ...i32(4), ...MUL, ...ADD, ...set(QEND),
+  ...get(QLPAIRS), ...set(QPP),
+  ...BLOCK,
+  ...LOOP,
+  ...get(QP), ...get(QEND), ...GE_U, ...brIf(1),
+  ...get(QP), ...v128Load(0), ...get(QVS), ...F32X4_DIV, ...F32X4_NEAREST, ...get(QVZ), ...F32X4_ADD,
+  ...V128_ZERO, ...F32X4_MAX, ...fconst(255), ...F32X4_MIN, ...get(QVZ), ...F32X4_SUB, ...I32X4_TRUNC, ...set(QVQ),
+  ...get(QPP), ...pairOf(0, 1), ...v128Store(0),
+  ...get(QPP), ...pairOf(2, 3), ...v128Store(16),
+  ...get(QP), ...i32(16), ...ADD, ...set(QP),
+  ...get(QPP), ...i32(32), ...ADD, ...set(QPP),
+  ...br(0),
+  ...END,
+  ...END,
+  ...get(QLPAIRS), ...get(QLW), ...get(QLACC), ...get(QLK), ...get(QLN), ...i32(4), ...I32_SHR_U, CALL, 1, // qgemv
+  ...i32(0), ...set(QP),
+  ...get(QLN), ...i32(4), ...MUL, ...set(QEND),
+  ...BLOCK,
+  ...LOOP,
+  ...get(QP), ...get(QEND), ...GE_U, ...brIf(1),
+  ...get(QOUTP), ...get(QP), ...ADD,
+  ...get(QLACC), ...get(QP), ...ADD, ...v128Load(0), ...F32X4_CONVERT,
+  ...get(QVS), ...get(QLWS), ...get(QP), ...ADD, ...v128Load(0), ...F32X4_MUL, ...F32X4_MUL,
+  ...v128Store(0),
+  ...get(QP), ...i32(16), ...ADD, ...set(QP),
+  ...br(0),
+  ...END,
+  ...END,
+  ...get(QROWX), ...get(QLK), ...i32(4), ...MUL, ...ADD, ...set(QROWX),
+  ...get(QOUTP), ...get(QLN), ...i32(4), ...MUL, ...ADD, ...set(QOUTP),
+  ...get(QR), ...i32(1), ...ADD, ...set(QR),
+  ...br(0),
+  ...END,
+  ...END,
+  ...END,
+];
+
+// silu_mul(src, n, dst): dst[j] = silu(src[j]) · src[n + j] (gate | up side by side), as the
+// graph's Sigmoid, Mul, Mul; n % 4 == 0.
+const [MSRC, MN, MDST, MP, MEND] = [0, 1, 2, 3, 4];
+const [MG, MS, MT, MNN] = [5, 6, 7, 8];
+const siluBody = [
+  ...vec([
+    [2, I32],
+    [4, V128],
+  ]),
+  ...i32(0), ...set(MP),
+  ...get(MN), ...i32(4), ...MUL, ...set(MEND),
+  ...BLOCK,
+  ...LOOP,
+  ...get(MP), ...get(MEND), ...GE_U, ...brIf(1),
+  ...get(MSRC), ...get(MP), ...ADD, ...v128Load(0), ...set(MG),
+  ...V128_ZERO, ...get(MG), ...F32X4_SUB, ...set(MS),
+  ...vexp(MS, MT, MNN), ...set(MS), // e^-g
+  ...fconst(1), ...fconst(1), ...get(MS), ...F32X4_ADD, ...F32X4_DIV, ...set(MS), // sigmoid
+  ...get(MDST), ...get(MP), ...ADD,
+  ...get(MG), ...get(MS), ...F32X4_MUL,
+  ...get(MSRC), ...get(MEND), ...ADD, ...get(MP), ...ADD, ...v128Load(0), ...F32X4_MUL,
+  ...v128Store(0),
+  ...get(MP), ...i32(16), ...ADD, ...set(MP),
+  ...br(0),
+  ...END,
+  ...END,
+  ...END,
+];
+
 const fnType = (params: number) => [0x60, ...vec(new Array(params).fill([I32])), ...vec([])];
 
-/** The module: imports its memory (env.memory), exports matvec, qgemv, sgemm, softmax, gelu. */
+/** The module: imports its memory (env.memory), exports matvec, qgemv, sgemm, softmax, gelu, qlinear, silu_mul. */
 export const MATVEC_WASM = Uint8Array.from([
   ...[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
   // types by their number of i32 parameters
-  ...section(1, vec([fnType(5), fnType(6), fnType(9), fnType(4), fnType(2)])),
+  ...section(1, vec([fnType(5), fnType(6), fnType(9), fnType(4), fnType(2), fnType(3)])),
   ...section(2, vec([[...str('env'), ...str('memory'), 0x02, 0x00, 1]])), // import memory, min 1 page
-  ...section(3, vec([[1], [0], [2], [3], [4]])), // matvec, qgemv, sgemm, softmax, gelu
-  ...section(7, vec(['matvec', 'qgemv', 'sgemm', 'softmax', 'gelu'].map((name, i) => [...str(name), 0x00, i]))),
+  ...section(3, vec([[1], [0], [2], [3], [4], [2], [5]])), // matvec, qgemv, sgemm, softmax, gelu, qlinear, silu_mul
+  ...section(7, vec(['matvec', 'qgemv', 'sgemm', 'softmax', 'gelu', 'qlinear', 'silu_mul'].map((name, i) => [...str(name), 0x00, i]))),
   ...section(
     10,
-    vec([matvecBody, qgemvBody, sgemmBody, softmaxBody, geluBody].map((b) => [...uleb(b.length), ...b])),
+    vec([matvecBody, qgemvBody, sgemmBody, softmaxBody, geluBody, qlinearBody, siluBody].map((b) => [...uleb(b.length), ...b])),
   ),
 ]);
 
@@ -345,6 +458,8 @@ export class SimdArena {
   private readonly runSgemm: (a: number, b: number, c: number, m: number, k: number, n: number, lda: number, ldb: number, ldc: number) => void;
   private readonly runSoftmax: (p: number, rows: number, n: number, ld: number) => void;
   private readonly runGelu: (p: number, n: number) => void;
+  private readonly runQlinear: (x: number, rows: number, k: number, w: number, n: number, ws: number, out: number, pairs: number, acc: number) => void;
+  private readonly runSilu: (src: number, n: number, dst: number) => void;
   private at = 0;
   private readonly end: number;
   private readonly vec: Float32Array;
@@ -364,6 +479,8 @@ export class SimdArena {
     this.runSgemm = instance.exports.sgemm as SimdArena['runSgemm'];
     this.runSoftmax = instance.exports.softmax as SimdArena['runSoftmax'];
     this.runGelu = instance.exports.gelu as SimdArena['runGelu'];
+    this.runQlinear = instance.exports.qlinear as SimdArena['runQlinear'];
+    this.runSilu = instance.exports.silu_mul as SimdArena['runSilu'];
     this.vec = this.alloc(h);
     this.out = this.alloc(maxRows);
     const x = this.bytes(maxK * 8);
@@ -454,6 +571,25 @@ export class SimdArena {
     this.own(x);
     if (n % 4) throw new Error('simd: softmax needs n % 4 == 0');
     this.runSoftmax(x.byteOffset, rows, n, ld * 4);
+  }
+
+  /**
+   * out (rows × n) = int8(x) · w: x (rows × k) quantized at once (DynamicQuantizeLinear), w
+   * packed by packInt8 (k × n, one scale per column in `scale`), as layers.ts int8Linear.
+   * All in this arena; k % 4 == 0, n % 16 == 0.
+   */
+  qlinear(x: Float32Array, rows: number, L: { k: number; n: number; w: Int8Array; scale: Float32Array }, out: Float32Array): void {
+    this.own(x, out, L.scale);
+    if (L.w.buffer !== this.memory.buffer) throw new Error('simd: weights outside the arena');
+    if (L.k % 4 || L.n % 16 || L.k * 4 > this.xPairs.length || L.n > this.qOut.length) throw new Error('simd: qlinear sizes');
+    this.runQlinear(x.byteOffset, rows, L.k, L.w.byteOffset, L.n, L.scale.byteOffset, out.byteOffset, this.xPairs.byteOffset, this.qOut.byteOffset);
+  }
+
+  /** dst[j] = silu(src[j]) · src[n + j] for j < n (n % 4 == 0). */
+  siluMul(src: Float32Array, n: number, dst: Float32Array): void {
+    this.own(src, dst);
+    if (n % 4) throw new Error('simd: silu_mul needs n % 4 == 0');
+    this.runSilu(src.byteOffset, n, dst.byteOffset);
   }
 
   /** x · (1 + erf(x / √2)) / 2 for n floats (n % 4 == 0), in place. */

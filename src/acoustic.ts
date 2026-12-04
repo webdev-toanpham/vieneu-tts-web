@@ -10,7 +10,7 @@
 //   h = RMSNorm(x); x += int8(silu(int8(h) · Wgate) · (int8(h) · Wup)) · Wdown
 //   out = RMSNorm(x)
 
-import { f, floats, int8Linear, int8s, linearScratch, packLinear, rmsNorm, type Int8Weights, type Linear } from './layers';
+import { f, floats, int8Linear, int8s, packLinear, rmsNorm, type Int8Weights, type Linear } from './layers';
 import { readNodes, readTensors } from './onnx';
 import { SimdArena } from './simd';
 
@@ -29,7 +29,6 @@ export class AcousticDecoder {
   private readonly attn: Float32Array;
   private readonly gu: Float32Array;
   private readonly m: Float32Array;
-  private readonly scratch: { q16: Int16Array; acc: Int32Array };
   private readonly keys: Float32Array;
   private readonly values: Float32Array;
   private readonly scores: Float32Array;
@@ -49,13 +48,13 @@ export class AcousticDecoder {
     this.D = this.H / heads;
     this.slots = pos.length / this.H;
     const ff = downW.k;
-    this.x = new Float32Array(2 * this.H);
-    this.h = new Float32Array(2 * this.H);
-    this.qkv = new Float32Array(2 * 3 * this.H);
-    this.attn = new Float32Array(2 * this.H);
-    this.gu = new Float32Array(2 * 2 * ff);
-    this.m = new Float32Array(2 * ff);
-    this.scratch = linearScratch(2, Math.max(this.H, ff), Math.max(3 * this.H, 2 * ff));
+    // In the arena, for its kernels.
+    this.x = arena.alloc(2 * this.H);
+    this.h = arena.alloc(2 * this.H);
+    this.qkv = arena.alloc(2 * 3 * this.H);
+    this.attn = arena.alloc(2 * this.H);
+    this.gu = arena.alloc(2 * 2 * ff);
+    this.m = arena.alloc(2 * ff);
     this.keys = new Float32Array(this.slots * this.H);
     this.values = new Float32Array(this.slots * this.H);
     this.scores = new Float32Array(this.slots);
@@ -90,7 +89,9 @@ export class AcousticDecoder {
     if (!posName) throw new Error('acoustic: no position embedding');
 
     const ff = gate.n;
-    const arena = new SimdArena(qkv.k * qkv.n + o.k * o.n + gate.k * 2 * ff + down.k * down.n + 4 * 16, {
+    const scales = qkv.n + o.n + 2 * ff + down.n;
+    const scratch = 2 * H + 2 * H + 6 * H + 2 * H + 4 * ff + 2 * ff;
+    const arena = new SimdArena(qkv.k * qkv.n + o.k * o.n + gate.k * 2 * ff + down.k * down.n + (scales + scratch) * 4 + 16 * 16, {
       maxK: Math.max(H, ff),
       maxN: Math.max(qkv.n, 2 * ff),
     });
@@ -122,7 +123,7 @@ export class AcousticDecoder {
    * their hidden states (rows × H) into `out`.
    */
   run(tokens: Float32Array, rows: number, out: Float32Array): void {
-    const { H, D, heads, x, h, qkv, attn, gu, m, arena, scratch } = this;
+    const { H, D, heads, x, h, qkv, attn, gu, m, arena } = this;
     const start = this.length;
     if (rows < 1 || rows > 2 || start + rows > this.slots) throw new Error('acoustic: too many tokens');
     for (let r = 0; r < rows; r++)
@@ -130,7 +131,7 @@ export class AcousticDecoder {
 
     // Attention
     for (let r = 0; r < rows; r++) rmsNorm(x, r * H, H, this.norms.n1, h, r * H);
-    int8Linear(arena, this.qkvW, h, rows, qkv, scratch);
+    int8Linear(arena, this.qkvW, h, rows, qkv);
     const s = f(Math.sqrt(f(1 / f(Math.sqrt(D)))));
     for (let r = 0; r < rows; r++) {
       const p = start + r;
@@ -165,19 +166,15 @@ export class AcousticDecoder {
         }
       }
     }
-    int8Linear(arena, this.oW, attn, rows, h, scratch);
+    int8Linear(arena, this.oW, attn, rows, h);
     for (let i = 0; i < rows * H; i++) x[i] = f(x[i] + h[i]);
 
     // MLP
     for (let r = 0; r < rows; r++) rmsNorm(x, r * H, H, this.norms.n2, h, r * H);
     const ff = this.downW.k;
-    int8Linear(arena, this.guW, h, rows, gu, scratch);
-    for (let r = 0; r < rows; r++)
-      for (let j = 0; j < ff; j++) {
-        const g = gu[r * 2 * ff + j];
-        m[r * ff + j] = f(f(g * f(1 / (1 + Math.exp(-g)))) * gu[r * 2 * ff + ff + j]);
-      }
-    int8Linear(arena, this.downW, m, rows, h, scratch);
+    int8Linear(arena, this.guW, h, rows, gu);
+    for (let r = 0; r < rows; r++) arena.siluMul(gu.subarray(r * 2 * ff), ff, m.subarray(r * ff));
+    int8Linear(arena, this.downW, m, rows, h);
     for (let i = 0; i < rows * H; i++) x[i] = f(x[i] + h[i]);
 
     for (let r = 0; r < rows; r++) rmsNorm(x, r * H, H, this.norms.final, out, r * H);
