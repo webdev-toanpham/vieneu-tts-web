@@ -1,16 +1,17 @@
-// Downloads the large files some tests compare against into .test-data/ (~115 MB):
-// sea-g2p's dictionary and the model's heads, at the revisions src/files.ts pins.
+// Downloads the large files some tests compare against into .test-data/ (~223 MB):
+// sea-g2p's dictionary, the model's heads and its backbone, at the revisions src/files.ts pins.
 import { createWriteStream, existsSync, mkdirSync, statSync } from 'node:fs';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
 const dir = new URL('../.test-data/', import.meta.url);
+const VIENEU = 'https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo/resolve/61b85e3d937fbbacb387714180e8182823512523/onnx_int8/';
 const files = {
   'sea_g2p.bin': ['https://raw.githubusercontent.com/pnnbao97/sea-g2p/v0.9.1/python/sea_g2p/sea_g2p.bin', 62_829_820],
-  'vieneu_v3_heads.npz': [
-    'https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo/resolve/61b85e3d937fbbacb387714180e8182823512523/onnx_int8/vieneu_v3_heads.npz',
-    52_219_622,
-  ],
+  'vieneu_v3_heads.npz': [`${VIENEU}vieneu_v3_heads.npz`, 52_219_622],
+  'vieneu_prefill.onnx': [`${VIENEU}vieneu_prefill.onnx`, 1_090_823],
+  'vieneu_decode_step.onnx': [`${VIENEU}vieneu_decode_step.onnx`, 1_062_040],
+  'vieneu_backbone_shared.data': [`${VIENEU}vieneu_backbone_shared.data`, 103_891_968],
 };
 
 mkdirSync(dir, { recursive: true });

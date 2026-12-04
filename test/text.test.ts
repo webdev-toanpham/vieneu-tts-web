@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import fixture from './fixtures/text.json';
 import tokenizerJson from '../src/assets/tokenizer.json';
 import {
+  ChunkJoiner,
   type G2p,
   type Gap,
   maxExpectedFrames,
@@ -14,6 +15,7 @@ import {
   syllableCount,
 } from '../src/text';
 import { PhonemeTokenizer } from '../src/tokenizer';
+import { joinAudio } from '../src/wav';
 import { fs, testData } from './data';
 
 // fixtures/text.json is what VieNeu-TTS's own Python pipeline produces for the same input
@@ -78,6 +80,7 @@ describe('pausePadSamples', () => {
 const dictPath = testData('SEA_G2P_DICT', 'sea_g2p.bin');
 
 describe.skipIf(!dictPath)('VieNeu text pipeline end to end, with sea-g2p (WebAssembly)', async () => {
+  if (!dictPath) return; // vitest still runs the body of a skipped describe
   const wasm = await import('../src/g2p/sea_g2p.js');
   wasm.initSync({ module: fs.readFileSync(new URL('../src/g2p/sea_g2p_bg.wasm', import.meta.url)) });
   const sea = new wasm.SeaG2p(fs.readFileSync(dictPath!));
@@ -95,5 +98,64 @@ describe.skipIf(!dictPath)('VieNeu text pipeline end to end, with sea-g2p (WebAs
     expect(phonemes).toEqual(t.phonemes);
     expect(phonemes.map(maxExpectedFrames)).toEqual(t.maxFrames);
     expect(phonemes.map((p) => tokenizer.encode(p))).toEqual(t.ids);
+  });
+});
+
+describe('ChunkJoiner', () => {
+  const SR = 48000;
+  // A chunk: `lead` s of near-silence, a tone of `sound` s, `tail` s of silence.
+  const chunk = (lead: number, sound: number, tail: number, seed: number) => {
+    const out = new Float32Array(Math.round((lead + sound + tail) * SR));
+    for (let i = 0; i < out.length; i++) {
+      const t = i / SR;
+      out[i] = t >= lead && t < lead + sound ? 0.3 * Math.sin(i * 0.05 * (seed + 1)) : 1e-4 * Math.sin(i);
+    }
+    return out;
+  };
+  // What the worker did before streaming: whole chunks, joined with pausePadSamples.
+  const whole = (wavs: Float32Array[], pauses: number[]) => {
+    const parts: Float32Array[] = [];
+    let prev: Float32Array | null = null;
+    wavs.forEach((wav, i) => {
+      if (!wav.length) return;
+      if (prev) parts.push(new Float32Array(pausePadSamples(prev, wav, SR, pauses[i])));
+      parts.push(wav);
+      prev = wav;
+    });
+    return joinAudio(parts);
+  };
+  const streamed = (wavs: Float32Array[], pauses: number[], piece: number) => {
+    const out: Float32Array[] = [];
+    const joiner = new ChunkJoiner(SR, (a) => out.push(a.slice()));
+    wavs.forEach((wav, i) => {
+      joiner.startChunk(pauses[i]);
+      for (let at = 0; at < wav.length; at += piece) joiner.push(wav.subarray(at, at + piece));
+      joiner.endChunk();
+    });
+    return joinAudio(out);
+  };
+
+  const cases: Array<[string, Float32Array[], number[]]> = [
+    ['silence at the edges', [chunk(0.1, 1, 0.2, 0), chunk(0.05, 0.7, 0.01, 1), chunk(0, 0.5, 0.4, 2)], [0, 0.5, 0.3]],
+    ['a lead longer than a piece', [chunk(0, 0.4, 0.1, 0), chunk(1.9, 0.5, 0, 1)], [0, 0.7]],
+    ['a silent chunk', [chunk(0, 0.5, 0, 0), chunk(0.6, 0, 0, 1), chunk(0.02, 0.5, 0, 2)], [0, 0.5, 0.5]],
+    ['an empty chunk', [chunk(0, 0.5, 0.1, 0), new Float32Array(0), chunk(0.02, 0.5, 0, 2)], [0, 0.3, 0.7]],
+    ['pauses already long enough', [chunk(0, 0.5, 0.6, 0), chunk(0.5, 0.5, 0, 1)], [0, 0.3]],
+  ];
+  it.each(cases)('streams the same audio as joining whole chunks: %s', (_, wavs, pauses) => {
+    const expected = whole(wavs, pauses);
+    for (const piece of [3840 * 10, 3840, 1000]) expect(streamed(wavs, pauses, piece)).toEqual(expected);
+  });
+
+  it('sends a chunk on before it ends, once it has sound', () => {
+    const sent: number[] = [];
+    const joiner = new ChunkJoiner(SR, (a) => sent.push(a.length));
+    joiner.startChunk(0);
+    joiner.push(chunk(0.5, 0, 0, 0)); // silence so far: held
+    expect(sent).toEqual([]);
+    joiner.push(chunk(0, 0.5, 0, 0));
+    expect(sent).toEqual([SR]);
+    joiner.push(chunk(0, 0.5, 0, 0));
+    expect(sent).toEqual([SR, SR / 2]);
   });
 });

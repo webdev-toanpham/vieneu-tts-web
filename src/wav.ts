@@ -24,3 +24,14 @@ export function toInt16(audio: Float32Array): Int16Array {
   for (let i = 0; i < audio.length; i++) out[i] = Math.max(-1, Math.min(1, audio[i])) * 0x7fff;
   return out;
 }
+
+/** The parts one after the other, in a new array. */
+export function joinAudio(parts: Float32Array[]): Float32Array {
+  const out = new Float32Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return out;
+}

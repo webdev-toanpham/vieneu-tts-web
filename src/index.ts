@@ -6,7 +6,7 @@ export { VieneuTTS, type VieneuOptions, type SynthesizeOptions, type Speech } fr
 export { DEFAULT_VOICE, listVoices, type VoiceInfo } from './voices';
 export { isSupported, supportIssue, type SupportIssue } from './support';
 export { CACHE_NAME, DOWNLOAD_SIZE, MODEL_FILES, type ModelFile, type ModelFileName } from './files';
-export type { OrtWasmPaths } from './protocol';
+export type { OrtWasmPaths, SpeechStats } from './protocol';
 export { toInt16, toWav } from './wav';
 
 /** Deletes the downloaded model from the browser's cache (it downloads again when next needed). */

@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>vieneu-tts-web benchmark</title>
+    <style>
+      body { font: 16px/1.5 system-ui, sans-serif; max-width: 720px; margin: 24px auto; padding: 0 16px; color: #1d2433; }
+      .row { display: flex; gap: 8px; align-items: center; margin: 12px 0; flex-wrap: wrap; }
+      select, button { font: inherit; padding: 6px 10px; min-height: 44px; }
+      table { border-collapse: collapse; width: 100%; font-size: 14px; }
+      th, td { border-bottom: 1px solid #dde; padding: 6px 4px; text-align: left; }
+      pre { white-space: pre-wrap; word-break: break-word; font-size: 12px; color: #556; }
+    </style>
+  </head>
+  <body>
+    <h1>Benchmark</h1>
+    <p>Đo tốc độ tạo giọng trên máy này. RTF dưới 1 là nhanh hơn thời gian nói. Thử vài số thread: trên điện thoại, ít thread đôi khi nhanh hơn. Mỗi lần chạy, trang tải lại để bắt đầu với bộ nhớ trống; kết quả được giữ lại.</p>
+    <div class="row">
+      <label>Thread
+        <select id="threads">
+          <option>auto</option><option>1</option><option>2</option><option>3</option><option>4</option><option>6</option>
+        </select>
+      </label>
+      <label>Văn bản
+        <select id="length">
+          <option value="short">ngắn</option><option value="medium" selected>vừa</option><option value="long">dài</option>
+        </select>
+      </label>
+      <button id="run" type="button">Chạy</button>
+      <button id="copy" type="button">Copy kết quả</button>
+      <button id="clear" type="button">Xóa</button>
+    </div>
+    <table>
+      <thead><tr><th>Thread</th><th>Văn bản</th><th>RTF</th><th>Âm thanh đầu</th><th>ms/frame: acoustic / logits / backbone / codec</th><th>MB</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <pre id="out"></pre>
+    <script type="module" src="./bench.ts"></script>
+  </body>
+</html>

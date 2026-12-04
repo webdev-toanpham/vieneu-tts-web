@@ -25,5 +25,28 @@ export type Response =
   | { type: 'progress'; loaded: number; total: number }
   | { type: 'ready' }
   | { type: 'load-error'; message: string }
-  | { type: 'done'; id: number; audio: Float32Array; sampleRate: number }
+  /** The next piece of a sentence's audio, in order (~0.8 s). */
+  | { type: 'audio'; id: number; audio: Float32Array }
+  /** The sentence is complete: its audio is the pieces sent before, joined. */
+  | { type: 'done'; id: number; sampleRate: number; stats: SpeechStats }
   | { type: 'error'; id: number; message: string };
+
+/** Where the time of one sentence went, in milliseconds: to compare devices, or tune `threads`. */
+export interface SpeechStats {
+  /** From the start of the sentence (model loaded, earlier sentences done) to its end. */
+  ms: number;
+  /** From the start to the first piece of audio. */
+  firstAudioMs: number;
+  /** Audio frames generated, 12.5 a second of speech. */
+  frames: number;
+  /** Preparing and reading each chunk's prompt (text, phonemes, the backbone's prefill). */
+  prefillMs: number;
+  /** The acoustic decoder, 16 runs a frame. */
+  acousticMs: number;
+  /** Scoring and sampling the codes (SIMD matvec against the embedding tables). */
+  logitsMs: number;
+  /** The backbone's step, once a frame. */
+  backboneMs: number;
+  /** The codec turning frames into audio. */
+  codecMs: number;
+}
