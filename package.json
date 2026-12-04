@@ -43,7 +43,7 @@
     "test-data": "node scripts/fetch-test-data.mjs",
     "typecheck": "tsc --noEmit",
     "demo": "vite --config demo/vite.config.js",
-    "prepack": "npm run build"
+    "prepare": "npm run build"
   },
   "peerDependencies": {
     "onnxruntime-web": "^1.31.1"
