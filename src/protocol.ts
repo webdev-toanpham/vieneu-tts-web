@@ -47,6 +47,6 @@ export interface SpeechStats {
   logitsMs: number;
   /** The backbone's step, once a frame. */
   backboneMs: number;
-  /** The codec turning frames into audio. */
+  /** The codec turning frames into audio (in a worker of its own: at the same time as the rest). */
   codecMs: number;
 }

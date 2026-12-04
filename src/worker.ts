@@ -4,7 +4,8 @@
 // text → chunks (text.ts) → phonemes → token ids → prompt embeddings (model.ts) → backbone
 // prefill (ONNX Runtime, several threads), then frame by frame on this thread: the acoustic
 // decoder picks 16 codes (acoustic.ts), the backbone steps once (backbone.ts); meanwhile
-// the MOSS codec turns groups of frames into 48 kHz audio in a worker of its own (codec.ts).
+// the MOSS codec turns groups of frames into 48 kHz audio in a worker of its own (codec.ts,
+// moss.ts).
 // Chunks are joined with the server's pauses.
 //
 // Ported from VieNeu-TTS a379529 (onnx_runtime_lite.OnnxV3LiteEngine.infer_stream and
@@ -22,6 +23,7 @@ import { PhonemeTokenizer } from './tokenizer';
 import { Embedder, RepetitionWindow, SAMPLING, headsFromNpz, readNpz, sample, speakerAnchor, type Heads, type VoicePreset } from './model';
 import { AcousticDecoder } from './acoustic';
 import { CodecWorker, LocalCodec, type Codec, type CodecSpec } from './codec';
+import { MossDecoder } from './moss';
 import { BackboneDecoder } from './backbone';
 import { SimdArena } from './simd';
 import { capSharedMemory } from './wasm-memory';
@@ -187,22 +189,20 @@ function loadModel(): Promise<Model> {
     });
     const acoustic = AcousticDecoder.load(new Uint8Array(await get('acoustic')), config.local_num_attention_heads);
     const spec = (JSON.parse(new TextDecoder().decode(await get('codecMeta'))) as { streaming_decode: CodecSpec }).streaming_decode;
-    const dataPath = 'moss_audio_tokenizer_decode_shared.data';
     let codec: Codec | null = null;
     if (typeof Worker !== 'undefined')
       try {
-        // The generation keeps this thread; the codec gets the other threads (at least one).
-        const threads = Math.max(1, ort.env.wasm.numThreads! - 1);
+        // The generation keeps this thread; the codec has one of its own.
         codec = await CodecWorker.start(
           new Worker(new URL('./codec-worker.ts', import.meta.url), { type: 'module' }),
-          { ortWasmPaths: settings.ortWasmPaths, threads, model: await get('codec'), data: await get('codecData'), dataPath, spec },
+          { model: await get('codec'), data: await get('codecData'), spec, maxFrames: CODEC_GROUP },
           () => (model = null), // it died: start again for the next sentence
         );
       } catch (err) {
         console.warn(`vieneu-tts-web: the codec runs in the model's worker (${err instanceof Error ? err.message : String(err)})`);
       }
     // Here then (the files went to the worker: read them again, from the cache).
-    codec ??= new LocalCodec(ort, await session(await get('codec'), [{ path: dataPath, data: new Uint8Array(await get('codecData')) }]), spec);
+    codec ??= new LocalCodec(MossDecoder.load(new Uint8Array(await get('codec')), new Uint8Array(await get('codecData')), spec, CODEC_GROUP));
     post({ type: 'ready' });
     return { g2p, heads, arena, prefill, backbone, acoustic, codec };
   })().catch((err: unknown) => {

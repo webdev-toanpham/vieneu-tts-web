@@ -61,3 +61,63 @@ describe('SimdArena matvec with a stride', () => {
     });
   });
 });
+
+describe('SimdArena fp32 kernels', () => {
+  it('multiplies matrices (sgemm), with row strides', () => {
+    const [m, k, n] = [12, 37, 48];
+    const arena = new SimdArena((m * 40 + k * 64 + m * 64) * 4 + 64);
+    const a = arena.alloc(m * 40); // lda 40
+    const b = arena.alloc(k * 64); // ldb 64
+    const c = arena.alloc(m * 64); // ldc 64
+    a.forEach((_, i) => (a[i] = Math.sin(i * 0.3)));
+    b.forEach((_, i) => (b[i] = Math.cos(i * 0.17)));
+    arena.sgemm(m, k, n, a, 40, b, 64, c, 64);
+    for (let r = 0; r < m; r++)
+      for (let j = 0; j < n; j++) {
+        let s = 0;
+        for (let i = 0; i < k; i++) s += a[r * 40 + i] * b[i * 64 + j];
+        expect(c[r * 64 + j]).toBeCloseTo(s, 4);
+      }
+  });
+
+  it('takes the softmax of rows', () => {
+    const arena = new SimdArena(3 * 24 * 4 + 16);
+    const x = arena.alloc(3 * 24);
+    const rows = [0, 1, 2].map((r) => Array.from({ length: 20 }, (_, i) => Math.sin(i * 1.3 + r) * 9 - (i === 5 ? Infinity : 0)));
+    rows.forEach((row, r) => x.set(row, r * 24));
+    arena.softmax(x, 3, 20, 24);
+    rows.forEach((row, r) => {
+      const max = Math.max(...row);
+      const e = row.map((v) => Math.exp(v - max));
+      const sum = e.reduce((p, q) => p + q, 0);
+      e.forEach((v, i) => expect(x[r * 24 + i]).toBeCloseTo(v / sum, 6));
+    });
+  });
+
+  it('applies GELU with erf', () => {
+    // erf: its Taylor series near 0, erfc's continued fraction further out (both ~1e-12)
+    const erf = (z: number) => {
+      const a = Math.abs(z);
+      if (a < 2.5) {
+        let term = z;
+        let sum = z;
+        for (let n = 1; n < 300; n++) {
+          term *= (-z * z) / n;
+          sum += term / (2 * n + 1);
+        }
+        return (2 / Math.sqrt(Math.PI)) * sum;
+      }
+      let f = 0;
+      for (let k = 60; k >= 1; k--) f = k / 2 / (a + f);
+      return Math.sign(z) * (1 - Math.exp(-a * a) / Math.sqrt(Math.PI) / (a + f));
+    };
+    const xs = Float32Array.from({ length: 400 }, (_, i) => (i - 200) / 25); // -8 … 8
+    const arena = new SimdArena(400 * 4 + 16);
+    const x = arena.alloc(400);
+    x.set(xs);
+    arena.gelu(x, 400);
+    let worst = 0;
+    xs.forEach((v, i) => (worst = Math.max(worst, Math.abs(x[i] - 0.5 * v * (1 + erf(v / Math.SQRT2))))));
+    expect(worst).toBeLessThan(1e-6);
+  });
+});
