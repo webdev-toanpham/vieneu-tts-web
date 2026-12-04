@@ -8,7 +8,7 @@
 
 ## Requirements
 
-- **A computer, or (experimentally) a recent phone.** On an iPhone 13 Pro Max (iOS 26.5, Safari) speech is generated ~2.5× faster than it plays (RTF 0.37–0.42 with 2 threads, the default on phones: its two fast cores share the generation, the audio decoding and the reading of prompts), starts playing after ~1.2 s, and the model loads from the cache in ~2 s. Older or smaller phones have not been tried; `supportIssue()` still returns `'mobile'` for phones and tablets. `demo/bench.html` measures a device.
+- **A computer, or (experimentally) a recent phone.** On an iPhone 13 Pro Max (iOS 26.5, Safari) speech is generated ~2.5× faster than it plays (RTF 0.37–0.42 with 2 threads, the default on phones: its two fast cores share the generation, the audio decoding and the reading of prompts), starts playing after ~1.2 s, and the model loads from the cache in ~2 s. Older or smaller phones have not been tried: `supportIssue()` reports `'too-small'` only where the browser says the device has under 4 GB of memory or 4 cores (Chrome on Android reports its memory, Safari on iOS does not). `demo/bench.html` measures a device.
 - **A cross-origin-isolated page**, for WebAssembly threads. Your server sends, for every file of the app:
 
   ```
@@ -84,7 +84,7 @@ await tts.synthesize(text, {
 ### Other exports
 
 - **`listVoices(): Promise<VoiceInfo[]>`** — the 25 preset voices (`{ name, description, gender, region }`), featured ones first. `DEFAULT_VOICE` is `'Hải Đăng'`, VieNeu's default.
-- **`isSupported()`**, **`supportIssue()`** — whether this browser should run the model; the reason if not: `'missing-api'`, `'not-isolated'`, `'mobile'` or `'too-small'` (under 4 GB of memory or 4 cores).
+- **`isSupported()`**, **`supportIssue()`** — whether this browser should run the model; the reason if not: `'missing-api'`, `'not-isolated'` or `'too-small'` (under 4 GB of memory or 4 cores). Phones are no longer turned away: `'mobile'` is not returned any more.
 - **`MODEL_FILES`**, **`DOWNLOAD_SIZE`**, **`CACHE_NAME`**, **`clearCache()`** — the files downloaded (pinned revisions), their total size, and where they are kept.
 - **`toWav(audio, sampleRate): Blob`**, **`toInt16(audio)`** — helpers to play or store the audio.
 
