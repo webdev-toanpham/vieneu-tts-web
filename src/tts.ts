@@ -13,9 +13,9 @@ export interface VieneuOptions {
    */
   ortWasmPaths?: OrtWasmPaths;
   /**
-   * Threads for ONNX Runtime. Default: up to 4 on a computer, 2 on a phone or tablet (an
-   * iPhone has two fast cores: 3 or 4 threads were slower than 2); 1 when the page is not
-   * cross-origin isolated.
+   * Threads: one generates the frames, the others decode the audio (the codec's worker) and
+   * read the prompts (ONNX Runtime). Default: up to 4 on a computer, 2 on a phone or tablet
+   * (an iPhone has two fast cores); 1 when the page is not cross-origin isolated.
    */
   threads?: number;
   /** Other URLs for the model files (copies of the same files, e.g. on your own server). */

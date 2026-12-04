@@ -45,3 +45,19 @@ describe('SimdArena', () => {
     expect(() => arena.alloc(64)).toThrow(/full/);
   });
 });
+
+describe('SimdArena matvec with a stride', () => {
+  it('reads rows further apart than their length', () => {
+    const arena = new SimdArena(64 * 4 * 100 + 64, { h: 64, maxRows: 64 });
+    const table = arena.alloc(64 * 100); // 64 rows of 100 floats, the first 32 of each used
+    table.forEach((_, i) => (table[i] = Math.cos(i * 0.21)));
+    const v = Float32Array.from({ length: 32 }, (_, i) => Math.sin(i));
+    const got = new Float32Array(64);
+    arena.matvec(table, 0, 64, 32, v, 0, got, 100);
+    got.forEach((x, r) => {
+      let s = 0;
+      for (let i = 0; i < 32; i++) s += table[r * 100 + i] * v[i];
+      expect(x).toBeCloseTo(s, 4);
+    });
+  });
+});

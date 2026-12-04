@@ -53,13 +53,13 @@ const F32X4_MUL = simd(0xe6);
 const lane = (l: number) => simd(0x1f, l); // f32x4.extract_lane
 const F32_STORE = [0x38, 2, 0]; // align 4, offset 0
 
-// matvec(table, rows, h, vec, out): out[r] = table[r] · vec for r < rows; rows of h floats,
-// h a multiple of 16; byte offsets. Four f32x4 accumulators per row.
-const [TABLE, ROWS, H, VEC, OUT, ROW, STOP, P, V, BYTES, A0] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+// matvec(table, rows, h, vec, out, stride): out[r] = table[r] · vec for r < rows; rows of h
+// floats `stride` bytes apart, h a multiple of 16; byte offsets. Four f32x4 accumulators.
+const [TABLE, ROWS, H, VEC, OUT, STRIDE, ROW, STOP, P, V, BYTES, ROW_END, A0] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
 const A = [A0, A0 + 1, A0 + 2, A0 + 3];
 const matvecBody = [
   ...vec([
-    [5, I32], // ROW, STOP, P, V, BYTES
+    [6, I32], // ROW, STOP, P, V, BYTES, ROW_END
     [4, V128], // A0..A3
   ]),
   ...get(H), ...i32(2), ...SHL, ...set(BYTES),
@@ -71,12 +71,13 @@ const matvecBody = [
   ...A.flatMap((a) => [...V128_ZERO, ...set(a)]),
   ...get(ROW), ...set(P),
   ...get(VEC), ...set(V),
-  ...get(ROW), ...get(BYTES), ...ADD, ...set(ROW), // ROW: the end of this row
+  ...get(ROW), ...get(BYTES), ...ADD, ...set(ROW_END),
+  ...get(ROW), ...get(STRIDE), ...ADD, ...set(ROW), // the next row
   ...LOOP,
   ...A.flatMap((a, k) => [...get(a), ...get(P), ...v128Load(16 * k), ...get(V), ...v128Load(16 * k), ...F32X4_MUL, ...F32X4_ADD, ...set(a)]),
   ...get(P), ...i32(64), ...ADD, ...set(P),
   ...get(V), ...i32(64), ...ADD, ...set(V),
-  ...get(P), ...get(ROW), ...LT_U, ...brIf(0),
+  ...get(P), ...get(ROW_END), ...LT_U, ...brIf(0),
   ...END,
   ...get(A[0]), ...get(A[1]), ...F32X4_ADD, ...get(A[2]), ...get(A[3]), ...F32X4_ADD, ...F32X4_ADD, ...set(A[0]),
   ...get(OUT),
@@ -138,9 +139,10 @@ const qgemvBody = [
 /** The module: imports its memory (env.memory), exports matvec and qgemv. */
 export const MATVEC_WASM = Uint8Array.from([
   ...[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
-  ...section(1, vec([[0x60, ...vec([[I32], [I32], [I32], [I32], [I32]]), ...vec([])]])), // type: (i32 ×5) → ()
+  // types: 0 (i32 ×5) → (), 1 (i32 ×6) → ()
+  ...section(1, vec([[0x60, ...vec(new Array(5).fill([I32])), ...vec([])], [0x60, ...vec(new Array(6).fill([I32])), ...vec([])]])),
   ...section(2, vec([[...str('env'), ...str('memory'), 0x02, 0x00, 1]])), // import memory, min 1 page
-  ...section(3, vec([[0], [0]])), // functions 0 and 1 have type 0
+  ...section(3, vec([[1], [0]])), // matvec: type 1, qgemv: type 0
   ...section(7, vec([[...str('matvec'), 0x00, 0], [...str('qgemv'), 0x00, 1]])),
   ...section(10, vec([[...uleb(matvecBody.length), ...matvecBody], [...uleb(qgemvBody.length), ...qgemvBody]])),
 ]);
@@ -151,7 +153,7 @@ const PAGE = 65536;
 
 /** Sizes of an arena's scratch space. */
 export interface ArenaScratch {
-  /** Length of matvec's vectors (a multiple of 16). */
+  /** Longest of matvec's vectors (a multiple of 16). */
   h?: number;
   /** Most matvec results. */
   maxRows?: number;
@@ -166,7 +168,7 @@ export interface ArenaScratch {
  */
 export class SimdArena {
   private readonly memory: WebAssembly.Memory;
-  private readonly runMatvec: (table: number, rows: number, h: number, vec: number, out: number) => void;
+  private readonly runMatvec: (table: number, rows: number, h: number, vec: number, out: number, stride: number) => void;
   private readonly runQgemv: (x: number, w: number, out: number, k: number, blocks: number) => void;
   private at = 0;
   private readonly end: number;
@@ -211,12 +213,15 @@ export class SimdArena {
     return new Int8Array(b, b.offset, length);
   }
 
-  /** Same as model.ts matvec; `table` must be an array of this arena. */
-  matvec(table: Float32Array, base: number, rows: number, H: number, vec: Float32Array, vo: number, out: Float32Array): void {
+  /**
+   * Same as model.ts matvec, with rows `stride` floats apart (default H, i.e. contiguous);
+   * `table` must be an array of this arena, H a multiple of 16.
+   */
+  matvec(table: Float32Array, base: number, rows: number, H: number, vec: Float32Array, vo: number, out: Float32Array, stride = H): void {
     if (table.buffer !== this.memory.buffer) throw new Error('simd: table outside the arena');
-    if (H !== this.vec.length || rows > this.out.length) throw new Error('simd: sizes');
+    if (H % 16 || H > this.vec.length || rows > this.out.length) throw new Error('simd: sizes');
     this.vec.set(vec.subarray(vo, vo + H));
-    this.runMatvec(table.byteOffset + base * 4, rows, H, this.vec.byteOffset, this.out.byteOffset);
+    this.runMatvec(table.byteOffset + base * 4, rows, H, this.vec.byteOffset, this.out.byteOffset, stride * 4);
     out.set(this.out.subarray(0, rows));
   }
 

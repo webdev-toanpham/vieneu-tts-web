@@ -19,7 +19,6 @@ export const MODEL_FILES = {
   heads: { url: `${VIENEU}vieneu_v3_heads.npz`, size: 52_219_622 },
   backbone: { url: `${VIENEU}vieneu_backbone_shared.data`, size: 103_891_968 },
   prefill: { url: `${VIENEU}vieneu_prefill.onnx`, size: 1_090_823 },
-  decode: { url: `${VIENEU}vieneu_decode_step.onnx`, size: 1_062_040 },
   acoustic: { url: `${VIENEU}vieneu_acoustic_cached.onnx`, size: 7_207_223 },
   codecMeta: { url: `${CODEC}codec_browser_onnx_meta.json`, size: 17_036 },
   codec: { url: `${CODEC}moss_audio_tokenizer_decode_step.onnx`, size: 351_400 },
@@ -28,7 +27,7 @@ export const MODEL_FILES = {
 
 export type ModelFileName = keyof typeof MODEL_FILES;
 
-/** Total download, in bytes (~273 MB). */
+/** Total download, in bytes (~272 MB). */
 export const DOWNLOAD_SIZE: number = Object.values(MODEL_FILES).reduce((n, f) => n + f.size, 0);
 
 /** Cache API bucket the files are kept in. Bumped whenever MODEL_FILES changes. */

@@ -1,16 +1,20 @@
 // The MOSS audio codec, which turns frames of codes into 48 kHz audio.
 //
+// It runs in a worker of its own (codec-worker.ts), on its own ONNX Runtime and threads,
+// while the next frames are generated: the generation (acoustic.ts, backbone.ts) keeps one
+// core busy, the codec takes the others (on a phone with two fast cores, the second). Where
+// a worker cannot start another, it runs in place, between frames.
+//
 // Tried and dropped:
-// - On the CPU in a worker of its own, beside the generation. ONNX Runtime already spreads
-//   each step over its threads; with one thread of its own the codec was ~3× slower and as
-//   slow as the generation, and a fifth busy thread slowed the generation down (no gain on
-//   an M4, ~30 MB more memory).
+// - The codec in a worker of its own while ONNX Runtime still ran the generation on all the
+//   threads: they fought for the same cores (no gain on an M4).
 // - On WebGPU in a worker of its own (branch experiment/webgpu-codec). On an M4, 5-6 ms a
 //   frame and RTF 0.27 rather than 0.29; on an iPhone 13 Pro Max, 29-70 ms a frame (slower
 //   than its CPU) and the page crashed after a few calls. It also needs ONNX Runtime's
 //   WebGPU build (29 MB more WebAssembly).
 
 import type * as Ort from 'onnxruntime-web/wasm';
+import type { OrtWasmPaths } from './protocol';
 
 /** The streaming decoder's state tensors (codec_browser_onnx_meta.json, streaming_decode). */
 export interface CodecSpec {
@@ -76,5 +80,132 @@ export class CodecStream {
     const mono = new Float32Array(len);
     for (let i = 0; i < len; i++) mono[i] = (audio[i] + audio[M + i]) / 2;
     return mono;
+  }
+}
+
+/** Decoded audio, and the time the codec took. */
+export interface Decoded {
+  audio: Float32Array;
+  ms: number;
+}
+
+/**
+ * Streams of frames to decode. A stream is one chunk's audio: frames go in order, and a new
+ * stream starts from a fresh state. Results come in the order asked.
+ */
+export interface Codec {
+  /** True if it decodes while the caller goes on (its own worker): no need to wait for it. */
+  readonly parallel: boolean;
+  decode(stream: number, codes: Int32Array): Promise<Decoded>;
+}
+
+/** The codec in this worker. */
+export class LocalCodec implements Codec {
+  readonly parallel = false;
+  private current = Number.NaN;
+  private stream: CodecStream | null = null;
+  private queue: Promise<unknown> = Promise.resolve();
+
+  constructor(
+    private readonly ort: typeof Ort,
+    private readonly session: Ort.InferenceSession,
+    private readonly spec: CodecSpec,
+  ) {}
+
+  decode(stream: number, codes: Int32Array): Promise<Decoded> {
+    const run = async () => {
+      if (stream !== this.current || !this.stream) {
+        this.current = stream;
+        this.stream = new CodecStream(this.ort, this.session, this.spec);
+      }
+      const t = performance.now();
+      const audio = await this.stream.decode(codes);
+      return { audio, ms: performance.now() - t };
+    };
+    const result = this.queue.then(run, run);
+    this.queue = result.catch(() => undefined);
+    return result;
+  }
+}
+
+// ── In a worker of its own ────────────────────────────────────────────────────────────
+
+/** Model worker → codec worker. */
+export type CodecRequest =
+  | {
+      type: 'init';
+      ortWasmPaths?: OrtWasmPaths;
+      threads: number;
+      model: ArrayBuffer;
+      data: ArrayBuffer;
+      dataPath: string;
+      spec: CodecSpec;
+    }
+  | { type: 'decode'; id: number; stream: number; codes: Int32Array };
+
+/** Codec worker → model worker. */
+export type CodecResponse =
+  | { type: 'ready' }
+  | { type: 'init-error'; message: string }
+  | { type: 'audio'; id: number; audio: Float32Array; ms: number }
+  | { type: 'error'; id: number; message: string };
+
+/** The codec in a worker of its own. */
+export class CodecWorker implements Codec {
+  readonly parallel = true;
+  private next = 1;
+  private readonly waiting = new Map<number, { resolve: (d: Decoded) => void; reject: (err: Error) => void }>();
+  private broken: Error | null = null;
+
+  private constructor(private readonly worker: Worker) {}
+
+  /**
+   * Starts `worker` (codec-worker.ts) with the codec's files (handed over, not copied).
+   * `onBroken`: the worker died later (e.g. out of memory). The caller makes the worker:
+   * its URL is relative to the caller's module.
+   */
+  static start(worker: Worker, init: Omit<Extract<CodecRequest, { type: 'init' }>, 'type'>, onBroken: (err: Error) => void): Promise<CodecWorker> {
+    const codec = new CodecWorker(worker);
+    return new Promise<CodecWorker>((resolve, reject) => {
+      let started = false;
+      worker.onmessage = (e: MessageEvent<CodecResponse>) => {
+        const msg = e.data;
+        if (msg.type === 'ready') {
+          started = true;
+          return resolve(codec);
+        }
+        if (msg.type === 'init-error') {
+          worker.terminate();
+          return reject(new Error(msg.message));
+        }
+        const job = codec.waiting.get(msg.id);
+        if (!job) return;
+        codec.waiting.delete(msg.id);
+        if (msg.type === 'audio') job.resolve({ audio: msg.audio, ms: msg.ms });
+        else job.reject(new Error(msg.message));
+      };
+      worker.onerror = (e) => {
+        e.preventDefault();
+        const err = new Error(e.message || 'codec worker failed');
+        codec.broken = err;
+        for (const job of codec.waiting.values()) job.reject(err);
+        codec.waiting.clear();
+        worker.terminate();
+        if (started) onBroken(err);
+        else reject(err);
+      };
+      const msg: CodecRequest = { type: 'init', ...init };
+      worker.postMessage(msg, [init.model, init.data]);
+    });
+  }
+
+  decode(stream: number, codes: Int32Array): Promise<Decoded> {
+    if (this.broken) return Promise.reject(this.broken);
+    const id = this.next++;
+    return new Promise<Decoded>((resolve, reject) => {
+      this.waiting.set(id, { resolve, reject });
+      const msg: CodecRequest = { type: 'decode', id, stream, codes };
+      this.worker.postMessage(msg, [codes.buffer]);
+    });
   }
 }
