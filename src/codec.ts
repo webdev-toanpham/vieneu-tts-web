@@ -1,9 +1,14 @@
 // The MOSS audio codec, which turns frames of codes into 48 kHz audio.
 //
-// Tried and dropped: running it in a worker of its own, beside the generation. ONNX Runtime
-// already spreads each step over its threads; with one thread of its own the codec was ~3×
-// slower and as slow as the generation, and a fifth busy thread slowed the generation down
-// (no gain on an M4, ~30 MB more memory).
+// Tried and dropped:
+// - On the CPU in a worker of its own, beside the generation. ONNX Runtime already spreads
+//   each step over its threads; with one thread of its own the codec was ~3× slower and as
+//   slow as the generation, and a fifth busy thread slowed the generation down (no gain on
+//   an M4, ~30 MB more memory).
+// - On WebGPU in a worker of its own (branch experiment/webgpu-codec). On an M4, 5-6 ms a
+//   frame and RTF 0.27 rather than 0.29; on an iPhone 13 Pro Max, 29-70 ms a frame (slower
+//   than its CPU) and the page crashed after a few calls. It also needs ONNX Runtime's
+//   WebGPU build (29 MB more WebAssembly).
 
 import type * as Ort from 'onnxruntime-web/wasm';
 
