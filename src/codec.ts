@@ -12,6 +12,11 @@
 //   frame and RTF 0.27 rather than 0.29; on an iPhone 13 Pro Max, 29-70 ms a frame (slower
 //   than its CPU) and the page crashed after a few calls. It also needs ONNX Runtime's
 //   WebGPU build (29 MB more WebAssembly).
+// - int8 matrix products. With standard WebAssembly SIMD they are no faster than fp32 on
+//   ARM (i32x4.dot_i16x8_s is three instructions there: 30 GMAC/s on an M4 either way), and
+//   the audio changes (28-31 dB SNR with int8 weights). Relaxed SIMD would be faster, by
+//   fused multiply-add (x1.7) or its int8 dot product (x6.8, 7-bit inputs: ~22 dB), but
+//   Safari on iOS 26 does not have it.
 
 import { MossDecoder } from './moss';
 
@@ -52,6 +57,8 @@ export interface Codec {
   /** True if it decodes while the caller goes on (its own worker): no need to wait for it. */
   readonly parallel: boolean;
   decode(stream: number, codes: Int32Array): Promise<Decoded>;
+  /** Frees what it holds (its worker). */
+  dispose(): void;
 }
 
 /** The codec in this worker. */
@@ -74,6 +81,8 @@ export class LocalCodec implements Codec {
       return Promise.reject(err instanceof Error ? err : new Error(String(err)));
     }
   }
+
+  dispose(): void {}
 }
 
 // ── In a worker of its own ────────────────────────────────────────────────────────────
@@ -154,5 +163,9 @@ export class CodecWorker implements Codec {
       const msg: CodecRequest = { type: 'decode', id, stream, codes };
       this.worker.postMessage(msg, [codes.buffer]);
     });
+  }
+
+  dispose(): void {
+    this.worker.terminate();
   }
 }

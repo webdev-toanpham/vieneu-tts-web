@@ -1,6 +1,6 @@
 # vieneu-tts-web
 
-[VieNeu-TTS](https://github.com/pnnbao97/VieNeu-TTS) v3 Turbo — Vietnamese text-to-speech — running entirely in the browser: no server, no Python. The model runs in Web Workers: [ONNX Runtime Web](https://onnxruntime.ai/docs/tutorials/web/) reads the prompt; the rest — its int8 layers frame by frame, and the audio codec beside them — runs on WebAssembly SIMD kernels of its own; the text side of VieNeu (normalization of numbers, dates, money, units, URLs…, phonemization, chunking, pauses) is ported to TypeScript, with [sea-g2p](https://github.com/pnnbao97/sea-g2p) compiled to WebAssembly.
+[VieNeu-TTS](https://github.com/pnnbao97/VieNeu-TTS) v3 Turbo — Vietnamese text-to-speech — running entirely in the browser: no server, no Python. The model runs in Web Workers: [ONNX Runtime Web](https://onnxruntime.ai/docs/tutorials/web/) reads the prompts, in a worker of its own; the rest — its int8 layers frame by frame, and the audio codec beside them — runs on WebAssembly SIMD kernels of its own; the text side of VieNeu (normalization of numbers, dates, money, units, URLs…, phonemization, chunking, pauses) is ported to TypeScript, with [sea-g2p](https://github.com/pnnbao97/sea-g2p) compiled to WebAssembly.
 
 > **Tiếng Việt:** Chạy giọng đọc VieNeu-TTS v3 Turbo ngay trong trình duyệt, không cần máy chủ. Lần đầu tải ~272 MB model (giữ lại trong bộ nhớ đệm của trình duyệt), sau đó tạo giọng nhanh gấp ~5 lần thời gian nói trên máy tính và phát ngay khi đoạn đầu tiên sẵn sàng. Điện thoại: đang thử nghiệm; trên iPhone 13 Pro Max (iOS 26.5) tạo giọng nhanh gấp ~2.5 lần thời gian nói, bắt đầu phát sau ~1.2 s (trang `demo/bench.html` đo tốc độ trên máy).
 
@@ -8,7 +8,7 @@
 
 ## Requirements
 
-- **A computer, or (experimentally) a recent phone.** On an iPhone 13 Pro Max (iOS 26.5, Safari) speech is generated ~2.5× faster than it plays (RTF 0.38–0.40 with 2 threads, the default on phones: one generates, one decodes audio), starts playing after ~1.2 s, and the model loads from the cache in ~2 s. Older or smaller phones have not been tried; `supportIssue()` still returns `'mobile'` for phones and tablets. `demo/bench.html` measures a device.
+- **A computer, or (experimentally) a recent phone.** On an iPhone 13 Pro Max (iOS 26.5, Safari) speech is generated ~2.5× faster than it plays (RTF 0.37–0.42 with 2 threads, the default on phones: its two fast cores share the generation, the audio decoding and the reading of prompts), starts playing after ~1.2 s, and the model loads from the cache in ~2 s. Older or smaller phones have not been tried; `supportIssue()` still returns `'mobile'` for phones and tablets. `demo/bench.html` measures a device.
 - **A cross-origin-isolated page**, for WebAssembly threads. Your server sends, for every file of the app:
 
   ```
@@ -73,7 +73,7 @@ await tts.synthesize(text, {
 | --- | --- |
 | `onProgress({ loaded, total })` | Download progress in bytes, while the model loads for the first time. |
 | `ortWasmPaths` | Where ONNX Runtime's `.wasm`/`.mjs` are: a URL prefix, or `{ mjs, wasm }`. Default: next to `onnxruntime-web`, as your bundler resolves it. See [Bundlers](#bundlers). |
-| `threads` | ONNX Runtime's threads, for reading the prompts. The frames are generated on one thread and the audio decoded on another (the codec's worker) either way. Default: up to 4 on a computer, 2 on a phone or tablet (an iPhone 13 Pro Max has two fast cores); 1 when the page is not cross-origin isolated. |
+| `threads` | ONNX Runtime's threads, for reading the prompts (in a worker of its own, the next chunk's while this one is generated). The frames are generated on one thread and the audio decoded on another (the codec's worker) either way. Default: up to 4 on a computer, 2 on a phone or tablet (an iPhone 13 Pro Max has two fast cores); 1 when the page is not cross-origin isolated. |
 | `files` | Other URLs for some model files (copies of the same files, e.g. on your own server), by name: see `MODEL_FILES`. |
 | `cacheName` | Cache API bucket for the downloads (default `CACHE_NAME`); `null` downloads every time. |
 
@@ -90,7 +90,7 @@ await tts.synthesize(text, {
 
 ## Bundlers
 
-The library is plain ES modules: `index.js` starts `worker.js` with `new Worker(new URL('./worker.js', import.meta.url), { type: 'module' })`, and the worker imports `onnxruntime-web/wasm` and loads `sea_g2p_bg.wasm` next to itself. Bundlers that understand `new URL(…, import.meta.url)` should pick everything up; so far it has been used with Vite.
+The library is plain ES modules: `index.js` starts `worker.js` with `new Worker(new URL('./worker.js', import.meta.url), { type: 'module' })`, which loads `sea_g2p_bg.wasm` next to itself and starts `prefill-worker.js` (which imports `onnxruntime-web/wasm`) and `codec-worker.js` the same way. Bundlers that understand `new URL(…, import.meta.url)` should pick everything up; so far it has been used with Vite.
 
 **Vite:** its dev server pre-bundles `onnxruntime-web` away from its `.wasm` files. Pass their URLs, and build workers as ES modules:
 
@@ -125,7 +125,7 @@ For each request, what VieNeu-TTS's server does, in the worker:
 2. **Phonemes**: sea-g2p (Rust → WebAssembly, `src/g2p/`) normalizes and phonemizes; emotion cues (`[cười]`, `<|emotion_N|>`) become their tokens.
 3. **Tokens** (`src/tokenizer.ts`): the model's byte-level BPE tokenizer.
 4. **Prompt** (`src/model.ts`): style token, phoneme tokens, then the voice's reference audio codes, embedded with the model's tied tables plus the voice's speaker anchor.
-5. **Model** (int8): the 12-layer backbone reads the prompt once (its prefill graph, on ONNX Runtime), then for each frame (12.5 per second) the acoustic decoder picks 16 codes — temperature 0.8, top-k 25, top-p 0.95, repetition penalty 1.2 over the last 64 frames — and the backbone steps once, until it predicts the end of speech or reaches the frame cap for the chunk's length. The acoustic decoder (16 runs a frame) and the backbone's steps run without ONNX Runtime (`src/acoustic.ts`, `src/backbone.ts`): the same computation as VieNeu's ONNX graphs, with their weights (read from the graphs, `src/onnx.ts`), their dynamic int8 quantization and an int8 WebAssembly SIMD kernel (`src/simd.ts`, ~3× ONNX Runtime Web's per thread), on one thread, the key/value cache kept in place. The codes are scored against the tied embedding tables with WebAssembly SIMD too.
+5. **Model** (int8): the 12-layer backbone reads the prompt once (its prefill graph, on ONNX Runtime, in a worker of its own: `src/prefill.ts`; it reads the next chunk's prompt while this chunk is generated), then for each frame (12.5 per second) the acoustic decoder picks 16 codes — temperature 0.8, top-k 25, top-p 0.95, repetition penalty 1.2 over the last 64 frames — and the backbone steps once, until it predicts the end of speech or reaches the frame cap for the chunk's length. The acoustic decoder (16 runs a frame) and the backbone's steps run without ONNX Runtime (`src/acoustic.ts`, `src/backbone.ts`): the same computation as VieNeu's ONNX graphs, with their weights (read from the graphs, `src/onnx.ts`), their dynamic int8 quantization and an int8 WebAssembly SIMD kernel (`src/simd.ts`, ~3× ONNX Runtime Web's per thread), on one thread, the key/value cache kept in place. The codes are scored against the tied embedding tables with WebAssembly SIMD too.
 6. **Audio**: the MOSS codec's streaming decoder turns groups of 10 frames into 48 kHz audio (the same audio as groups of 25, with less memory) in a worker of its own while the next frames are generated (`src/codec.ts`), sent on as soon as it is decoded; chunks are joined with their pauses, minus the silence already at their edges. It runs without ONNX Runtime too (`src/moss.ts`: four transformers at 50–400 Hz over windowed caches; fp32 matrix products, softmax and GELU in WebAssembly SIMD): about as fast in its products, but it attends only to the cache positions that hold something and copies no state in and out.
 
 Steps 1–4 are checked against VieNeu-TTS's own Python on the same inputs (`test/`): identical chunks, pauses, phonemes, frame caps and token ids, and the same prompt embeddings to 4 decimals. The parts run without ONNX Runtime are checked against the ONNX graphs on ONNX Runtime: the acoustic decoder to 3e-6, the backbone's steps to 1e-7 until a value quantizes one step apart (then ~1e-3), the codec's audio to 116 dB SNR. Sampling is random, as in VieNeu, so two runs of the same text differ slightly.

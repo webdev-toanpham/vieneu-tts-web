@@ -2,16 +2,15 @@
 // VieNeu-TTS v3 Turbo in a worker: what its server does for one request, with the text
 // pipeline in TypeScript plus sea-g2p compiled to WebAssembly. For one sentence:
 // text → chunks (text.ts) → phonemes → token ids → prompt embeddings (model.ts) → backbone
-// prefill (ONNX Runtime, several threads), then frame by frame on this thread: the acoustic
-// decoder picks 16 codes (acoustic.ts), the backbone steps once (backbone.ts); meanwhile
-// the MOSS codec turns groups of frames into 48 kHz audio in a worker of its own (codec.ts,
-// moss.ts).
+// prefill (ONNX Runtime, in a worker of its own: prefill.ts), then frame by frame on this
+// thread: the acoustic decoder picks 16 codes (acoustic.ts), the backbone steps once
+// (backbone.ts); meanwhile the MOSS codec turns groups of frames into 48 kHz audio in a
+// worker of its own (codec.ts, moss.ts), and the prefill reads the next chunk's prompt.
 // Chunks are joined with the server's pauses.
 //
 // Ported from VieNeu-TTS a379529 (onnx_runtime_lite.OnnxV3LiteEngine.infer_stream and
 // v3turbo.infer_stream). Left out: the watermark, and the CUDA-only scheduler.
 
-import * as ort from 'onnxruntime-web/wasm';
 import initG2p, { SeaG2p, puncNorm } from './g2p/sea_g2p.js';
 import config from './assets/config.json';
 import tokenizerJson from './assets/tokenizer.json';
@@ -25,13 +24,10 @@ import { AcousticDecoder } from './acoustic';
 import { CodecWorker, LocalCodec, type Codec, type CodecSpec, type Decoded } from './codec';
 import { MossDecoder } from './moss';
 import { BackboneDecoder } from './backbone';
+import { LocalPrefill, PrefillWorker, type Prefill, type Prefilled } from './prefill';
 import { SimdArena } from './simd';
-import { capSharedMemory } from './wasm-memory';
 
 declare const self: DedicatedWorkerGlobalScope;
-
-// Before ONNX Runtime makes its memory: 1 GB at most rather than 4 (iOS, see wasm-memory.ts).
-capSharedMemory();
 
 const post = (msg: Response, transfer: Transferable[] = []) => self.postMessage(msg, transfer);
 
@@ -53,11 +49,10 @@ let settings: WorkerConfig = { cacheName: null };
 
 function configure(c: WorkerConfig): void {
   settings = c;
-  if (c.ortWasmPaths) ort.env.wasm.wasmPaths = c.ortWasmPaths as typeof ort.env.wasm.wasmPaths;
-  // Threads need a cross-origin-isolated page; four is where the measured speed levels off.
-  const auto = Math.min(4, Math.max(1, (navigator.hardwareConcurrency || 2) - 1));
-  ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.max(1, c.threads ?? auto) : 1;
 }
+
+/** ONNX Runtime's threads for the prefill; four is where the measured speed levels off. */
+const prefillThreads = () => settings.threads ?? Math.min(4, Math.max(1, (navigator.hardwareConcurrency || 2) - 1));
 
 /** A model file, at the URL the page chose for it if any. */
 const fileFor = (name: ModelFileName): ModelFile => ({ ...MODEL_FILES[name], url: settings.files?.[name] ?? MODEL_FILES[name].url });
@@ -131,8 +126,8 @@ interface Model {
   heads: Heads;
   /** Where the heads are, and their matvec. */
   arena: SimdArena;
-  /** The backbone's prefill (the prompt at once), in ONNX Runtime. */
-  prefill: ort.InferenceSession;
+  /** The backbone's prefill (the prompt at once), in ONNX Runtime, in a worker of its own if it can (prefill.ts). */
+  prefill: Prefill;
   /** Its steps, run here from the prefill's cache (backbone.ts). */
   backbone: BackboneDecoder;
   /** Run here, not in ONNX Runtime (acoustic.ts). */
@@ -157,15 +152,6 @@ function loadModel(): Promise<Model> {
     const cache = await openCache();
     const progress = new Progress();
     const get = (name: ModelFileName) => download(fileFor(name), cache, progress);
-    // Low memory: no pre-packed copy of the weights, no arena keeping peak allocations.
-    const lean: ort.InferenceSession.SessionOptions = {
-      executionProviders: ['wasm'],
-      enableCpuMemArena: false,
-      enableMemPattern: false,
-      extra: { session: { disable_prepacking: '1' } },
-    };
-    const session = (bytes: ArrayBuffer | Uint8Array, externalData?: ort.ExternalDataFileDescription[]) =>
-      ort.InferenceSession.create(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes), { ...lean, ...(externalData ? { externalData } : {}) });
 
     await initG2p(); // sea_g2p_bg.wasm next to sea_g2p.js (in dist: next to worker.js)
     const sea = new SeaG2p(new Uint8Array(await get('dictionary')));
@@ -176,13 +162,11 @@ function loadModel(): Promise<Model> {
     };
     const { heads, arena } = loadHeads(await get('heads'));
 
-    // The prefill and decode graphs read the same weights: one session holds both (onnx.ts),
-    // so the weights are loaded once.
-    // The prefill in ONNX Runtime; the steps here, with their own copy of the weights.
-    const prefillGraph = new Uint8Array(await get('prefill'));
-    const weights = new Uint8Array(await get('backbone'));
-    const prefill = await session(prefillGraph, [{ path: 'vieneu_backbone_shared.data', data: weights }]);
-    const backbone = BackboneDecoder.load(prefillGraph, weights, {
+    // The backbone's steps run here, with their own copy of its weights (packed for the
+    // kernels); then the files go to the prefill, in ONNX Runtime.
+    const prefillGraph = await get('prefill');
+    const weights = await get('backbone');
+    const backbone = BackboneDecoder.load(new Uint8Array(prefillGraph), new Uint8Array(weights), {
       layers: config.num_hidden_layers,
       heads: config.num_attention_heads,
       kvHeads: config.num_key_value_heads,
@@ -191,22 +175,40 @@ function loadModel(): Promise<Model> {
     });
     const acoustic = AcousticDecoder.load(new Uint8Array(await get('acoustic')), config.local_num_attention_heads);
     const spec = (JSON.parse(new TextDecoder().decode(await get('codecMeta'))) as { streaming_decode: CodecSpec }).streaming_decode;
-    let codec: Codec | null = null;
-    if (typeof Worker !== 'undefined')
-      try {
-        // The generation keeps this thread; the codec has one of its own.
-        codec = await CodecWorker.start(
-          new Worker(new URL('./codec-worker.ts', import.meta.url), { type: 'module' }),
-          { model: await get('codec'), data: await get('codecData'), spec, maxFrames: CODEC_GROUP },
-          () => (model = null), // it died: start again for the next sentence
-        );
-      } catch (err) {
-        console.warn(`vieneu-tts-web: the codec runs in the model's worker (${err instanceof Error ? err.message : String(err)})`);
-      }
-    // Here then (the files went to the worker: read them again, from the cache).
-    codec ??= new LocalCodec(MossDecoder.load(new Uint8Array(await get('codec')), new Uint8Array(await get('codecData')), spec, CODEC_GROUP));
+    const died = () => (model = null); // a worker died: start again for the next sentence
+    const inPlace = (what: string, err: unknown) =>
+      console.warn(`vieneu-tts-web: the ${what} runs in the model's worker (${err instanceof Error ? err.message : String(err)})`);
+    // The generation keeps this thread; the prefill and the codec have one each, started at once.
+    // If they cannot, here (their files went to the worker: read again, from the cache).
+    const startPrefill = async (): Promise<Prefill> => {
+      const init = { threads: prefillThreads(), wasmPaths: settings.ortWasmPaths };
+      if (typeof Worker !== 'undefined')
+        try {
+          const worker = new Worker(new URL('./prefill-worker.ts', import.meta.url), { type: 'module' });
+          return await PrefillWorker.start(worker, { ...init, graph: prefillGraph, data: weights }, died);
+        } catch (err) {
+          inPlace('prefill', err);
+        }
+      return LocalPrefill.start({ ...init, graph: await get('prefill'), data: await get('backbone') });
+    };
+    const startCodec = async (): Promise<Codec> => {
+      if (typeof Worker !== 'undefined')
+        try {
+          const worker = new Worker(new URL('./codec-worker.ts', import.meta.url), { type: 'module' });
+          return await CodecWorker.start(worker, { model: await get('codec'), data: await get('codecData'), spec, maxFrames: CODEC_GROUP }, died);
+        } catch (err) {
+          inPlace('codec', err);
+        }
+      return new LocalCodec(MossDecoder.load(new Uint8Array(await get('codec')), new Uint8Array(await get('codecData')), spec, CODEC_GROUP));
+    };
+    const [prefill, codec] = await Promise.allSettled([startPrefill(), startCodec()]);
+    if (prefill.status === 'rejected' || codec.status === 'rejected') {
+      // The one that started would hold its memory through the next try: stop it.
+      for (const r of [prefill, codec]) if (r.status === 'fulfilled') r.value.dispose();
+      throw prefill.status === 'rejected' ? prefill.reason : (codec as PromiseRejectedResult).reason;
+    }
     post({ type: 'ready' });
-    return { g2p, heads, arena, prefill, backbone, acoustic, codec };
+    return { g2p, heads, arena, prefill: prefill.value, backbone, acoustic, codec: codec.value };
   })().catch((err: unknown) => {
     model = null; // tried again next time (e.g. back online)
     const message = err instanceof Error ? err.message : String(err);
@@ -234,11 +236,8 @@ function voiceFor(m: Model, name: string) {
 // ── Generation ────────────────────────────────────────────────────────────────────────
 
 const H = config.hidden_size;
-const L = config.num_hidden_layers;
 const NVQ = config.n_vq;
 const VA = config.audio_vocab_size;
-
-const f32 = (data: Float32Array, dims: number[]) => new ort.Tensor('float32', data, dims);
 
 /** Where a sentence's time goes: a stopwatch adding each lap to one of SpeechStats' totals. */
 class Laps {
@@ -313,29 +312,31 @@ const yieldToEvents = () =>
     yieldChannel.port2.postMessage(null);
   });
 
-/** Audio of one chunk's phonemes, at most `maxFrames` frames (12.5 a second), handed to `onAudio` as it is decoded. */
+/** A chunk's prompt, given to the prefill. */
+interface Prompt {
+  prefilled: Promise<Prefilled>;
+  /** Most frames of its audio (12.5 a second). */
+  maxFrames: number;
+  /** The pause before it. */
+  pause: number;
+}
+
+/** Audio of one chunk from its prompt `p`, handed to `onAudio` as it is decoded. */
 async function generate(
   m: Model,
   voice: ReturnType<typeof voiceFor>,
-  ids: number[],
-  maxFrames: number,
+  p: Prompt,
   check: () => void,
   laps: Laps,
   queue: AudioQueue,
   onAudio: (audio: Float32Array) => void,
 ): Promise<void> {
   const { embedder } = voice;
-  const prompt = embedder.prompt(ids, voice.codes);
-  const T = prompt.length;
-  const pre = await m.prefill.run({ inputs_embeds: f32(prompt.data, [1, T, H]) });
-  const names = m.prefill.outputNames; // hidden, present_k_0…, present_v_0…
-  const present = (i: number) => pre[names[1 + i]].data as Float32Array;
-  m.backbone.start(
-    Array.from({ length: L }, (_, i) => present(i)),
-    Array.from({ length: L }, (_, i) => present(L + i)),
-    T,
-  );
-  const h = (pre[names[0]].data as Float32Array).slice((T - 1) * H, T * H);
+  const { maxFrames } = p;
+  const pre = await p.prefilled;
+  check();
+  m.backbone.start(pre.keys, pre.values, pre.length);
+  const h = pre.hidden;
   laps.lap('prefillMs');
 
   const hist = Array.from({ length: NVQ }, () => new RepetitionWindow(SAMPLING.repetitionWindow));
@@ -421,14 +422,31 @@ async function speak(m: Model, text: string, voiceName: string, check: () => voi
   const [chunks, gaps] = normalizeToChunks(text, m.g2p);
   const joiner = new ChunkJoiner(SAMPLE_RATE, emit);
   const queue = new AudioQueue();
-  for (const [i, chunk] of chunks.entries()) {
-    const phonemes = phonemize(chunk, m.g2p);
-    const ids = tokenizer.encode(phonemes);
-    if (!ids.length) continue;
-    const pause = GAP_SILENCE[gaps[i - 1] ?? 'sentence'];
-    queue.then(() => joiner.startChunk(pause));
-    await generate(m, voice, ids, Math.min(MAX_FRAMES, maxExpectedFrames(phonemes)), check, laps, queue, (audio) => joiner.push(audio));
-    // The next chunk's prompt is read while the codec finishes this one.
+  let at = 0;
+  /** The next chunk with something to say: its prompt, given to the prefill. */
+  const nextPrompt = (): Prompt | null => {
+    for (; at < chunks.length; at++) {
+      const phonemes = phonemize(chunks[at], m.g2p);
+      const ids = tokenizer.encode(phonemes);
+      if (!ids.length) continue;
+      const pause = GAP_SILENCE[gaps[at - 1] ?? 'sentence'];
+      at++;
+      const prompt = voice.embedder.prompt(ids, voice.codes);
+      const prefilled = m.prefill.run(prompt.data, prompt.length);
+      prefilled.catch(() => undefined); // seen in turn (or not at all, if cancelled before)
+      return { prefilled, pause, maxFrames: Math.min(MAX_FRAMES, maxExpectedFrames(phonemes)) };
+    }
+    return null;
+  };
+  let next = nextPrompt();
+  while (next) {
+    const p = next;
+    queue.then(() => joiner.startChunk(p.pause));
+    // In its own worker, the prefill reads the next chunk's prompt while this one is generated.
+    if (m.prefill.parallel) next = nextPrompt();
+    await generate(m, voice, p, check, laps, queue, (audio) => joiner.push(audio));
+    // Here, it reads it while the codec finishes this one.
+    if (!m.prefill.parallel) next = nextPrompt();
     queue.then(() => joiner.endChunk());
   }
   await queue.done();
