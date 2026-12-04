@@ -1,0 +1,22 @@
+vieneu-tts-web
+Copyright 2026 ToanPham
+
+This product includes work from the following projects, all under the Apache License,
+Version 2.0:
+
+- VieNeu-TTS (https://github.com/pnnbao97/VieNeu-TTS), commit a37952907cd2e30e4105faee9f2c2abd22e9f5c2.
+  src/text.ts, src/model.ts and src/worker.ts are TypeScript ports of parts of its Python
+  code (vieneu_utils/phonemize_text.py, vieneu_utils/core_utils.py,
+  vieneu/_v3_turbo_engine/onnx_runtime_lite.py, vieneu/_v3_turbo_engine/rep_history.py,
+  vieneu/v3turbo.py). src/assets/voices.json is its src/vieneu/assets/voices_v3_turbo.json.
+
+- VieNeu-TTS v3 Turbo model (https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo).
+  src/assets/config.json and src/assets/tokenizer.json come from its onnx_int8 export.
+  The model weights are not included; they are downloaded at run time.
+
+- sea-g2p (https://github.com/pnnbao97/sea-g2p), version 0.9.1, compiled to WebAssembly
+  in src/g2p/ with the changes in scripts/sea-g2p-wasm/sea-g2p-wasm.patch. Its dictionary
+  is not included; it is downloaded at run time.
+
+- MOSS Audio Tokenizer Nano (https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX),
+  the audio codec. Not included; downloaded at run time.

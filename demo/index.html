@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>vieneu-tts-web demo</title>
+    <style>
+      body { font: 16px/1.5 system-ui, sans-serif; max-width: 720px; margin: 24px auto; padding: 0 16px; color: #1d2433; }
+      textarea { width: 100%; box-sizing: border-box; font: inherit; padding: 8px; }
+      .row { display: flex; gap: 8px; align-items: center; margin: 12px 0; flex-wrap: wrap; }
+      select, button { font: inherit; padding: 6px 10px; }
+      progress { width: 100%; }
+      #status { color: #556; min-height: 1.5em; }
+      audio { width: 100%; margin-top: 8px; }
+    </style>
+  </head>
+  <body>
+    <h1>vieneu-tts-web</h1>
+    <p>VieNeu-TTS v3 Turbo chạy ngay trong trình duyệt. Lần đầu tải ~273 MB, những lần sau lấy từ bộ nhớ đệm.</p>
+    <textarea id="text" rows="5">Buổi sáng hôm ấy, sương mù phủ kín cả thung lũng. Hẹn gặp lúc 7h30 ngày 12/03/2025 tại TP.HCM, giá chỉ 1.500.000đ.</textarea>
+    <div class="row">
+      <select id="voice" aria-label="Giọng"></select>
+      <button id="speak" type="button">Đọc</button>
+      <button id="stop" type="button" disabled>Dừng</button>
+    </div>
+    <progress id="progress" hidden></progress>
+    <p id="status"></p>
+    <audio id="audio" controls></audio>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

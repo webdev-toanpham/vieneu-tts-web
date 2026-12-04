@@ -1,0 +1,145 @@
+// The page side: starts the worker, hands it sentences, and passes on download progress.
+
+import { CACHE_NAME, type ModelFileName } from './files';
+import type { OrtWasmPaths, Request, Response } from './protocol';
+import { DEFAULT_VOICE } from './voices';
+
+export interface VieneuOptions {
+  /**
+   * Where ONNX Runtime's WebAssembly files are: a URL prefix, or `{ mjs, wasm }` with the URL
+   * of `ort-wasm-simd-threaded.mjs` and `.wasm`. Default: next to onnxruntime-web, as your
+   * bundler resolves it. Set it when that fails (e.g. Vite's dev server; see the README).
+   */
+  ortWasmPaths?: OrtWasmPaths;
+  /** Threads for ONNX Runtime. Default: up to 4 (1 when the page is not cross-origin isolated). */
+  threads?: number;
+  /** Other URLs for the model files (copies of the same files, e.g. on your own server). */
+  files?: Partial<Record<ModelFileName, string>>;
+  /** Cache API bucket the downloads are kept in; `null` downloads them every time. */
+  cacheName?: string | null;
+  /** Download progress, in bytes, while the model loads (only the first time it is downloaded). */
+  onProgress?: (progress: { loaded: number; total: number }) => void;
+}
+
+export interface SynthesizeOptions {
+  /** Preset voice name (see listVoices); the default voice otherwise. */
+  voice?: string;
+  /** Cancels the sentence: the promise rejects with an AbortError, the model stops at the next frame. */
+  signal?: AbortSignal;
+}
+
+export interface Speech {
+  /** Mono samples in [-1, 1]. */
+  audio: Float32Array;
+  /** 48000. */
+  sampleRate: number;
+}
+
+const abortError = () => new DOMException('The operation was aborted.', 'AbortError');
+
+/**
+ * VieNeu-TTS in a Web Worker. One instance holds one copy of the model (~560 MB of memory
+ * once loaded): create it once and keep it.
+ */
+export class VieneuTTS {
+  private worker: Worker | null = null;
+  private nextId = 1;
+  private readonly pending = new Map<number, { resolve: (s: Speech) => void; reject: (err: Error) => void }>();
+  private ready: Promise<void> | null = null;
+  private settle: { resolve: () => void; reject: (err: Error) => void } | null = null;
+
+  constructor(private readonly options: VieneuOptions = {}) {}
+
+  /**
+   * Downloads the model (the first time) and starts it; `synthesize` does the same by itself.
+   * Rejects if a download fails; calling again retries.
+   */
+  load(): Promise<void> {
+    if (this.ready) return this.ready;
+    const worker = this.ensure();
+    this.ready = new Promise<void>((resolve, reject) => (this.settle = { resolve, reject }));
+    this.post(worker, { type: 'load' });
+    return this.ready;
+  }
+
+  /** Speech for `text`, read like VieNeu-TTS's server reads it (numbers, dates, pauses…). */
+  synthesize(text: string, { voice = DEFAULT_VOICE, signal }: SynthesizeOptions = {}): Promise<Speech> {
+    if (signal?.aborted) return Promise.reject(abortError());
+    let worker: Worker;
+    try {
+      worker = this.ensure();
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+    }
+    void this.load().catch(() => undefined); // its failure is this sentence's error too
+    const id = this.nextId++;
+    return new Promise<Speech>((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      signal?.addEventListener(
+        'abort',
+        () => {
+          if (!this.pending.delete(id)) return;
+          this.post(worker, { type: 'cancel', id });
+          reject(abortError());
+        },
+        { once: true },
+      );
+      this.post(worker, { type: 'synth', id, text, voice });
+    });
+  }
+
+  /** Stops the worker and frees the model; pending sentences reject. The instance can load again. */
+  dispose(): void {
+    this.reset(abortError());
+  }
+
+  private post(worker: Worker, msg: Request): void {
+    worker.postMessage(msg);
+  }
+
+  private ensure(): Worker {
+    if (this.worker) return this.worker;
+    const worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
+    worker.onmessage = (e: MessageEvent<Response>) => this.receive(e.data);
+    // The worker itself broke (failed to start, or crashed, e.g. out of memory).
+    worker.onerror = (e) => {
+      e.preventDefault();
+      this.reset(new Error(e.message || 'VieNeu worker failed'));
+    };
+    const { ortWasmPaths, threads, files, cacheName = CACHE_NAME } = this.options;
+    this.post(worker, { type: 'init', config: { ortWasmPaths, threads, files, cacheName } });
+    this.worker = worker;
+    return worker;
+  }
+
+  private receive(msg: Response): void {
+    switch (msg.type) {
+      case 'progress':
+        return this.options.onProgress?.({ loaded: msg.loaded, total: msg.total });
+      case 'ready':
+        this.settle?.resolve();
+        this.settle = null;
+        return;
+      case 'load-error':
+        this.settle?.reject(new Error(msg.message));
+        this.settle = null;
+        this.ready = null; // load() tries again
+        return;
+    }
+    const job = this.pending.get(msg.id);
+    if (!job) return; // cancelled meanwhile
+    this.pending.delete(msg.id);
+    if (msg.type === 'done') job.resolve({ audio: msg.audio, sampleRate: msg.sampleRate });
+    else job.reject(new Error(msg.message));
+  }
+
+  private reset(error: Error): void {
+    this.worker?.terminate();
+    this.worker = null;
+    this.settle?.reject(error);
+    this.settle = null;
+    this.ready = null;
+    for (const job of this.pending.values()) job.reject(error);
+    this.pending.clear();
+  }
+}

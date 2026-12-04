@@ -1,0 +1,424 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 3476bf8..741ed7b 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -32,6 +32,12 @@ version = "0.6.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "349f9b6a179ed607305526ca489b34ad0a41aed5f7980fa90eb03160b69598fb"
+ 
++[[package]]
++name = "bumpalo"
++version = "3.20.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
++
+ [[package]]
+ name = "cc"
+ version = "1.2.56"
+@@ -210,7 +216,7 @@ dependencies = [
+  "proc-macro2",
+  "pyo3-macros-backend",
+  "quote",
+- "syn",
++ "syn 2.0.117",
+ ]
+ 
+ [[package]]
+@@ -223,7 +229,7 @@ dependencies = [
+  "proc-macro2",
+  "pyo3-build-config",
+  "quote",
+- "syn",
++ "syn 2.0.117",
+ ]
+ 
+ [[package]]
+@@ -311,6 +317,7 @@ dependencies = [
+  "rayon",
+  "regex",
+  "unicode-normalization",
++ "wasm-bindgen",
+ ]
+ 
+ [[package]]
+@@ -330,6 +337,17 @@ dependencies = [
+  "unicode-ident",
+ ]
+ 
++[[package]]
++name = "syn"
++version = "3.0.10"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "unicode-ident",
++]
++
+ [[package]]
+ name = "target-lexicon"
+ version = "0.12.16"
+@@ -371,3 +389,47 @@ name = "unindent"
+ version = "0.2.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "7264e107f553ccae879d21fbea1d6724ac785e8c3bfc762137959b5802826ef3"
++
++[[package]]
++name = "wasm-bindgen"
++version = "0.2.130"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a0181c14ddd6c7b8b0b0132a5f1ea2f32be0d893cd3ea97b6e3b28886b8a3d1c"
++dependencies = [
++ "cfg-if",
++ "rustversion",
++ "wasm-bindgen-macro",
++ "wasm-bindgen-shared",
++]
++
++[[package]]
++name = "wasm-bindgen-macro"
++version = "0.2.130"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6e931a02a39abdbf66966fc35902b5ed58344750a70885bed4ebb3d8eaf28ed9"
++dependencies = [
++ "quote",
++ "wasm-bindgen-macro-support",
++]
++
++[[package]]
++name = "wasm-bindgen-macro-support"
++version = "0.2.130"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2ca4b54280e455bd831e33a6b8e734baf432fe63fbc35c42ac14ce67a043a53a"
++dependencies = [
++ "bumpalo",
++ "proc-macro2",
++ "quote",
++ "syn 3.0.10",
++ "wasm-bindgen-shared",
++]
++
++[[package]]
++name = "wasm-bindgen-shared"
++version = "0.2.130"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
++dependencies = [
++ "unicode-ident",
++]
+diff --git a/Cargo.toml b/Cargo.toml
+index 3e9b52e..e62ad42 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -7,14 +7,23 @@ edition = "2021"
+ name = "sea_g2p_rs"
+ crate-type = ["cdylib", "rlib"]
+ 
++[features]
++# The Python wheel is the default build. `wasm` builds the browser module:
++#   wasm-pack build --target web --no-default-features --features wasm
++default = ["python", "mmap"]
++python = ["dep:pyo3", "dep:pyo3-build-config", "dep:rayon"]
++mmap = ["dep:memmap2"]
++wasm = ["dep:wasm-bindgen"]
++
+ [dependencies]
+-pyo3 = { version = "0.23", features = ["extension-module", "abi3-py310", "generate-import-lib"] }
++pyo3 = { version = "0.23", features = ["extension-module", "abi3-py310", "generate-import-lib"], optional = true }
+ regex = "1.10"
+ fancy-regex = "0.13"
+ once_cell = "1.19"
+-memmap2 = "0.9"
+-rayon = "1.10"
++memmap2 = { version = "0.9", optional = true }
++rayon = { version = "1.10", optional = true }
+ unicode-normalization = "0.1"
++wasm-bindgen = { version = "0.2", optional = true }
+ 
+ [build-dependencies]
+-pyo3-build-config = "0.23"
++pyo3-build-config = { version = "0.23", optional = true }
+diff --git a/src/core/dict.rs b/src/core/dict.rs
+index c5f43fd..e82982c 100644
+--- a/src/core/dict.rs
++++ b/src/core/dict.rs
+@@ -16,9 +16,33 @@
+ //!
+ //! The mmap is never modified; `scripts/seap.py` is the writer.
+ 
++#[cfg(feature = "mmap")]
+ use memmap2::Mmap;
++#[cfg(feature = "mmap")]
+ use std::fs::File;
+ use std::io;
++use std::sync::Arc;
++
++/// The dictionary bytes: a memory map of the file, or bytes already in memory
++/// (WebAssembly has no file system). Shared, so the normalizer and the G2P
++/// engine can read one copy; an `Arc<Vec>` rather than `Arc<[u8]>`, which would
++/// copy the 60 MB again when made from a `Vec`.
++pub enum Storage {
++    #[cfg(feature = "mmap")]
++    Mapped(Mmap),
++    Shared(Arc<Vec<u8>>),
++}
++
++impl std::ops::Deref for Storage {
++    type Target = [u8];
++    fn deref(&self) -> &[u8] {
++        match self {
++            #[cfg(feature = "mmap")]
++            Storage::Mapped(m) => m,
++            Storage::Shared(b) => b.as_slice(),
++        }
++    }
++}
+ 
+ /// Section kinds for version-2 language tables.
+ pub const SECTION_TH: u32 = 3;
+@@ -32,7 +56,7 @@ pub const SECTION_TH_FREQ: u32 = 4;
+ pub const SECTION_ID: u32 = 5;
+ 
+ pub struct PhonemeDict {
+-    mmap: Mmap,
++    mmap: Storage,
+     string_count: u32,
+     merged_count: u32,
+     common_count: u32,
+@@ -47,9 +71,23 @@ pub struct PhonemeDict {
+ 
+ impl PhonemeDict {
+     pub fn new(path: &str) -> io::Result<Self> {
+-        let file = File::open(path)?;
+-        let mmap = unsafe { Mmap::map(&file)? };
++        #[cfg(feature = "mmap")]
++        {
++            let file = File::open(path)?;
++            Self::from_storage(Storage::Mapped(unsafe { Mmap::map(&file)? }))
++        }
++        #[cfg(not(feature = "mmap"))]
++        {
++            Self::from_bytes(Arc::new(std::fs::read(path)?))
++        }
++    }
++
++    /// A dictionary from bytes already in memory (the whole `.bin` file).
++    pub fn from_bytes(bytes: Arc<Vec<u8>>) -> io::Result<Self> {
++        Self::from_storage(Storage::Shared(bytes))
++    }
+ 
++    fn from_storage(mmap: Storage) -> io::Result<Self> {
+         if mmap.len() < 32 || &mmap[0..4] != b"SEAP" {
+             return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid dictionary format"));
+         }
+diff --git a/src/g2p/mod.rs b/src/g2p/mod.rs
+index 936d648..fd8a43e 100644
+--- a/src/g2p/mod.rs
++++ b/src/g2p/mod.rs
+@@ -118,14 +118,23 @@ pub struct G2PEngine {
+ 
+ impl G2PEngine {
+     pub fn new(dict_path: &str) -> io::Result<Self> {
+-        Ok(Self {
+-            dict: PhonemeDict::new(dict_path)?,
++        Ok(Self::with_dict(PhonemeDict::new(dict_path)?))
++    }
++
++    /// An engine reading the dictionary from bytes in memory (see [`PhonemeDict::from_bytes`]).
++    pub fn from_bytes(bytes: std::sync::Arc<Vec<u8>>) -> io::Result<Self> {
++        Ok(Self::with_dict(PhonemeDict::from_bytes(bytes)?))
++    }
++
++    fn with_dict(dict: PhonemeDict) -> Self {
++        Self {
++            dict,
+             merged_cache: RwLock::new(HashMap::with_capacity(2048)),
+             common_cache: RwLock::new(HashMap::with_capacity(1024)),
+             missing_merged: RwLock::new(std::collections::HashSet::new()),
+             missing_common: RwLock::new(std::collections::HashSet::new()),
+             segmentation_cache: RwLock::new(HashMap::with_capacity(512)),
+-        })
++        }
+     }
+ 
+     fn cached_lookup_merged(&self, word: &str) -> Option<String> {
+diff --git a/src/lang/vi/mod.rs b/src/lang/vi/mod.rs
+index fb03329..f9f6882 100644
+--- a/src/lang/vi/mod.rs
++++ b/src/lang/vi/mod.rs
+@@ -61,6 +61,7 @@ pub mod misc;
+ pub mod translit;
+ pub mod audit;
+ 
++#[cfg(feature = "python")]
+ use pyo3::prelude::*;
+ // fancy_regex only for patterns requiring look-arounds
+ use fancy_regex::{Regex as FRegex, Captures as FCaps};
+@@ -1024,16 +1025,16 @@ pub fn clean_vietnamese_text_ctx(text: &str, force_vi: bool) -> String {
+     current_text.to_lowercase()
+ }
+ 
+-#[pyclass]
++#[cfg_attr(feature = "python", pyclass)]
+ pub struct Normalizer {
+-    #[pyo3(get)]
++    #[cfg_attr(feature = "python", pyo3(get))]
+     pub lang: String,
+ }
+ 
+-#[pymethods]
++#[cfg_attr(feature = "python", pymethods)]
+ impl Normalizer {
+-    #[new]
+-    #[pyo3(signature = (lang="vi", dict_path=None))]
++    #[cfg_attr(feature = "python", new)]
++    #[cfg_attr(feature = "python", pyo3(signature = (lang="vi", dict_path=None)))]
+     pub fn new(lang: &str, dict_path: Option<&str>) -> Self {
+         // Load the phoneme dictionary, used to look words up when reading
+         // paths, URLs and emails the Vietnamese way. A failed load is ignored:
+@@ -1058,7 +1059,7 @@ impl Normalizer {
+             .collect()
+     }
+ 
+-    #[pyo3(signature = (text, punc_norm=false))]
++    #[cfg_attr(feature = "python", pyo3(signature = (text, punc_norm=false)))]
+     pub fn normalize(&self, text: &str, punc_norm: bool) -> String {
+         if text.is_empty() { return String::new(); }
+ 
+@@ -1126,6 +1127,7 @@ impl Normalizer {
+         }
+     }
+ 
++    #[cfg(feature = "python")]
+     #[pyo3(signature = (texts, punc_norm=false))]
+     pub fn normalize_batch(&self, py: Python<'_>, texts: Vec<String>, punc_norm: bool) -> PyResult<Vec<String>> {
+         py.allow_threads(|| {
+diff --git a/src/lang/vi/technical.rs b/src/lang/vi/technical.rs
+index 64de2ac..f72b934 100644
+--- a/src/lang/vi/technical.rs
++++ b/src/lang/vi/technical.rs
+@@ -47,6 +47,14 @@ pub fn init_norm_dict(path: &str) {
+     }
+ }
+ 
++/// Same as [`init_norm_dict`], from bytes already in memory.
++pub fn init_norm_dict_bytes(bytes: std::sync::Arc<Vec<u8>>) {
++    if NORM_DICT.get().is_some() { return; }
++    if let Ok(d) = PhonemeDict::from_bytes(bytes) {
++        let _ = NORM_DICT.set(d);
++    }
++}
++
+ pub fn dict_has(word: &str) -> bool {
+     NORM_DICT.get()
+         .map(|d| d.lookup_merged(word).is_some() || d.lookup_common(word).is_some())
+diff --git a/src/lib.rs b/src/lib.rs
+index 8a6893c..683d379 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -24,12 +24,16 @@
+ //! Tests live in `tests/`, not beside the code: `tests/*.rs` for Rust,
+ //! `tests/python/` for the Python end-to-end suite.
+ 
++#[cfg(feature = "python")]
+ use pyo3::prelude::*;
++#[cfg(feature = "python")]
+ use pyo3::wrap_pyfunction;
+ pub mod core;
+ pub mod g2p;
+ pub mod lang;
+ pub mod punc;
++#[cfg(feature = "wasm")]
++pub mod wasm;
+ 
+ /// Normalize trailing punctuation as a **pure string operation**, without
+ /// re-running normalization or G2P.
+@@ -38,17 +42,20 @@ pub mod punc;
+ /// longer ones only get a "." appended when they do not already end in
+ /// `,` `.` `!` `?`. Pipelines that need to settle punctuation at a chunk
+ /// boundary — text or phonemes — can call this instead of normalizing again.
++#[cfg(feature = "python")]
+ #[pyfunction]
+ fn punc_norm(text: &str) -> String {
+     crate::punc::apply_punc_norm(text)
+ }
+ 
++#[cfg(feature = "python")]
+ #[pyclass]
+ struct G2P {
+     engine: g2p::G2PEngine,
+     thai: std::sync::OnceLock<lang::th::Thai>,
+ }
+ 
++#[cfg(feature = "python")]
+ #[pymethods]
+ impl G2P {
+     #[new]
+@@ -178,6 +185,7 @@ impl G2P {
+     }
+ }
+ 
++#[cfg(feature = "python")]
+ /// sea_g2p_rs: Rust core for sea-g2p
+ #[pymodule]
+ fn sea_g2p_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+diff --git a/src/wasm.rs b/src/wasm.rs
+new file mode 100644
+index 0000000..a7f9373
+--- /dev/null
++++ b/src/wasm.rs
+@@ -0,0 +1,53 @@
++//! WebAssembly bindings (wasm-bindgen) for browsers: the Vietnamese pipeline of
++//! `SEAPipeline("vi")` with the dictionary handed over as bytes — no file system,
++//! no memory map, no threads.
++
++use std::sync::Arc;
++use wasm_bindgen::prelude::*;
++
++use crate::g2p::G2PEngine;
++use crate::lang::vi::{technical, Normalizer};
++
++#[wasm_bindgen]
++pub struct SeaG2p {
++    engine: G2PEngine,
++    normalizer: Normalizer,
++}
++
++#[wasm_bindgen]
++impl SeaG2p {
++    /// `dict`: the whole `sea_g2p.bin`. One copy serves the normalizer and the G2P engine.
++    #[wasm_bindgen(constructor)]
++    pub fn new(dict: Vec<u8>) -> Result<SeaG2p, JsError> {
++        let bytes = Arc::new(dict); // no copy: the bytes JS handed over stay where they are
++        technical::init_norm_dict_bytes(bytes.clone());
++        let engine = G2PEngine::from_bytes(bytes).map_err(|e| JsError::new(&e.to_string()))?;
++        Ok(SeaG2p { engine, normalizer: Normalizer::new("vi", None) })
++    }
++
++    /// Normalization then phonemization: `SEAPipeline("vi").run(text, punc_norm)`.
++    pub fn run(&self, text: &str, punc_norm: bool) -> String {
++        if text.is_empty() {
++            return String::new();
++        }
++        let normalized = self.normalizer.normalize(text, punc_norm);
++        self.engine.phonemize(&normalized)
++    }
++
++    /// `Normalizer("vi").normalize(text, punc_norm)`.
++    pub fn normalize(&self, text: &str, punc_norm: bool) -> String {
++        self.normalizer.normalize(text, punc_norm)
++    }
++
++    /// `G2P("vi").convert(text, punc_norm)`.
++    pub fn phonemize(&self, text: &str, punc_norm: bool) -> String {
++        let input = if punc_norm { crate::punc::apply_punc_norm(text) } else { text.to_string() };
++        self.engine.phonemize(&input)
++    }
++}
++
++/// `punc_norm(text)`: settle the trailing punctuation of a chunk.
++#[wasm_bindgen(js_name = puncNorm)]
++pub fn punc_norm(text: &str) -> String {
++    crate::punc::apply_punc_norm(text)
++}
