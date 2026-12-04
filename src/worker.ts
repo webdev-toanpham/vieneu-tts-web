@@ -20,6 +20,7 @@ import type { Request, Response, SpeechStats, WorkerConfig } from './protocol';
 import { ChunkJoiner, GAP_SILENCE, maxExpectedFrames, normalizeToChunks, phonemize, type G2p } from './text';
 import { PhonemeTokenizer } from './tokenizer';
 import { Embedder, RepetitionWindow, SAMPLING, headsFromNpz, readNpz, sample, speakerAnchor, type Heads, type VoicePreset } from './model';
+import { AcousticDecoder } from './acoustic';
 import { CodecStream, type CodecSpec } from './codec';
 import { mergeBackbone } from './onnx';
 import { SimdArena } from './simd';
@@ -128,7 +129,8 @@ interface Model {
   arena: SimdArena;
   /** Prefill and decode in one (onnx.ts): an empty past runs the prefill. */
   backbone: ort.InferenceSession;
-  acoustic: ort.InferenceSession;
+  /** Run here, not in ONNX Runtime (acoustic.ts). */
+  acoustic: AcousticDecoder;
   codec: ort.InferenceSession;
   codecSpec: CodecSpec;
 }
@@ -138,9 +140,9 @@ let model: Promise<Model> | null = null;
 /** The heads, copied into WebAssembly memory for SIMD matvec (the npz buffer can go). */
 function loadHeads(npz: ArrayBuffer): { heads: Heads; arena: SimdArena } {
   const arrays = readNpz(npz);
-  // + 4 floats each: arrays start on 16 bytes
-  const floats = [...arrays.values()].reduce((n, a) => n + a.data.length + 4, 0);
-  const arena = new SimdArena(floats, config.hidden_size, Math.max(config.audio_vocab_size, config.text_vocab_size));
+  // + 16 bytes each: arrays start on 16 bytes
+  const bytes = [...arrays.values()].reduce((n, a) => n + a.data.length * 4 + 16, 0);
+  const arena = new SimdArena(bytes, { h: config.hidden_size, maxRows: Math.max(config.audio_vocab_size, config.text_vocab_size) });
   return { heads: headsFromNpz(arrays, (n) => arena.alloc(n)), arena };
 }
 
@@ -174,7 +176,7 @@ function loadModel(): Promise<Model> {
     const backbone = await session(graph, [
       { path: 'vieneu_backbone_shared.data', data: new Uint8Array(await get('backbone')) },
     ]);
-    const acoustic = await session(await get('acoustic'));
+    const acoustic = AcousticDecoder.load(new Uint8Array(await get('acoustic')), config.local_num_attention_heads);
     const codecSpec = (JSON.parse(new TextDecoder().decode(await get('codecMeta'))) as { streaming_decode: CodecSpec })
       .streaming_decode;
     const codecData = [{ path: 'moss_audio_tokenizer_decode_shared.data', data: new Uint8Array(await get('codecData')) }];
@@ -211,8 +213,6 @@ const H = config.hidden_size;
 const L = config.num_hidden_layers;
 const NVQ = config.n_vq;
 const VA = config.audio_vocab_size;
-const L_LOC = config.local_num_hidden_layers;
-const HEADS_LOC = config.local_num_attention_heads;
 
 const f32 = (data: Float32Array, dims: number[]) => new ort.Tensor('float32', data, dims);
 const i64 = (values: number[], dims: number[]) => new ort.Tensor('int64', BigInt64Array.from(values, BigInt), dims);
@@ -267,21 +267,10 @@ async function generate(
   const textLogits = new Float32Array(config.text_vocab_size);
   const sgs = config.speech_generation_start_token_id;
   const startEmb = m.heads.textEmb.subarray(sgs * H, (sgs + 1) * H);
-  const emptyPast = f32(new Float32Array(0), [1, HEADS_LOC, 0, H / HEADS_LOC]);
-  const pastFeed = (outs: ort.InferenceSession.OnnxValueMapType, names: readonly string[]) => {
-    const feed: Record<string, ort.Tensor> = {};
-    for (let i = 0; i < L_LOC; i++) {
-      feed[`past_k_${i}`] = outs[names[1 + i]];
-      feed[`past_v_${i}`] = outs[names[1 + L_LOC + i]];
-    }
-    return feed;
-  };
-  const emptyFeed: Record<string, ort.Tensor> = {};
-  for (let i = 0; i < L_LOC; i++) emptyFeed[`past_k_${i}`] = emptyFeed[`past_v_${i}`] = emptyPast;
 
   const tok = new Float32Array(2 * H);
+  const hid = new Float32Array(2 * H);
   const slot = new Float32Array(H);
-  const acNames = m.acoustic.outputNames;
   const codec = new CodecStream(ort, m.codec, m.codecSpec);
   let pending: number[][] = [];
   const decodePending = async () => {
@@ -297,9 +286,9 @@ async function generate(
     // feeds back each code it picks; 16 codes, one per codebook.
     tok.set(h, 0);
     tok.set(startEmb, H);
-    let o = await m.acoustic.run({ token_emb: f32(tok, [1, 2, H]), position_ids: i64([0, 1], [1, 2]), ...emptyFeed });
+    m.acoustic.reset();
+    m.acoustic.run(tok, 2, hid);
     laps.lap('acousticMs');
-    let hid = o[acNames[0]].data as Float32Array;
     const slot0 = hid.slice(0, H);
     const codes: number[] = new Array(NVQ);
     m.arena.matvec(m.heads.audioEmb, 0, VA, H, hid, H, logits);
@@ -308,13 +297,8 @@ async function generate(
     laps.lap('logitsMs');
     for (let ch = 1; ch < NVQ; ch++) {
       const e = (ch - 1) * VA + codes[ch - 1];
-      o = await m.acoustic.run({
-        token_emb: f32(m.heads.audioEmb.slice(e * H, (e + 1) * H), [1, 1, H]),
-        position_ids: i64([ch + 1], [1, 1]),
-        ...pastFeed(o, acNames),
-      });
+      m.acoustic.run(m.heads.audioEmb.subarray(e * H, (e + 1) * H), 1, hid);
       laps.lap('acousticMs');
-      hid = o[acNames[0]].data as Float32Array;
       m.arena.matvec(m.heads.audioEmb, ch * VA * H, VA, H, hid, 0, logits);
       codes[ch] = sample(logits, hist[ch], SAMPLING);
       hist[ch].add(codes[ch]);

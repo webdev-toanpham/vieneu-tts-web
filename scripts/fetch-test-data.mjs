@@ -1,4 +1,4 @@
-// Downloads the large files some tests compare against into .test-data/ (~223 MB):
+// Downloads the large files some tests compare against into .test-data/ (~230 MB):
 // sea-g2p's dictionary, the model's heads and its backbone, at the revisions src/files.ts pins.
 import { createWriteStream, existsSync, mkdirSync, statSync } from 'node:fs';
 import { Readable } from 'node:stream';
@@ -11,6 +11,7 @@ const files = {
   'vieneu_v3_heads.npz': [`${VIENEU}vieneu_v3_heads.npz`, 52_219_622],
   'vieneu_prefill.onnx': [`${VIENEU}vieneu_prefill.onnx`, 1_090_823],
   'vieneu_decode_step.onnx': [`${VIENEU}vieneu_decode_step.onnx`, 1_062_040],
+  'vieneu_acoustic_cached.onnx': [`${VIENEU}vieneu_acoustic_cached.onnx`, 7_207_223],
   'vieneu_backbone_shared.data': [`${VIENEU}vieneu_backbone_shared.data`, 103_891_968],
 };
 
