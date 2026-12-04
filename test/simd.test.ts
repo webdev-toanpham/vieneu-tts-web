@@ -3,10 +3,26 @@ import { matvec } from '../src/model';
 import { SimdArena } from '../src/simd';
 
 describe('SimdArena', () => {
+  it('multiplies int16 rows by int8 matrices exactly (qgemv)', () => {
+    for (const [k, n] of [[4, 16], [768, 2304], [2048, 768], [12, 48]]) {
+      const arena = new SimdArena(k * n + 16, { maxK: k, maxN: n });
+      const w = Int8Array.from({ length: k * n }, (_, i) => ((i * 2654435761) >>> 24) - 128);
+      const x = Int16Array.from({ length: k }, (_, i) => ((i * 40503) % 511) - 255);
+      const out = new Int32Array(n);
+      arena.qgemv(x, arena.packInt8(w, k, n), k, n, out);
+      const expected = Int32Array.from({ length: n }, (_, j) => {
+        let s = 0;
+        for (let i = 0; i < k; i++) s += x[i] * w[i * n + j];
+        return s;
+      });
+      expect(out).toEqual(expected);
+    }
+  });
+
   it('computes what the JS matvec computes', () => {
     const H = 768;
     const rows = 300;
-    const arena = new SimdArena(rows * H + 8, H, 1024);
+    const arena = new SimdArena(rows * H * 4 + 32, { h: H, maxRows: 1024 });
     const table = arena.alloc(rows * H);
     table.forEach((_, i) => (table[i] = Math.sin(i * 0.37)));
     const vec = Float32Array.from({ length: H + 5 }, (_, i) => Math.cos(i * 0.11));
@@ -19,13 +35,120 @@ describe('SimdArena', () => {
   });
 
   it('only reads tables of its own memory', () => {
-    const arena = new SimdArena(16, 16, 4);
+    const arena = new SimdArena(64, { h: 16, maxRows: 4 });
     expect(() => arena.matvec(new Float32Array(64), 0, 4, 16, new Float32Array(16), 0, new Float32Array(4))).toThrow(/arena/);
   });
 
   it('refuses to allocate past its size', () => {
-    const arena = new SimdArena(16, 16, 4);
+    const arena = new SimdArena(64, { h: 16, maxRows: 4 });
     arena.alloc(16);
     expect(() => arena.alloc(64)).toThrow(/full/);
+  });
+});
+
+describe('SimdArena matvec with a stride', () => {
+  it('reads rows further apart than their length', () => {
+    const arena = new SimdArena(64 * 4 * 100 + 64, { h: 64, maxRows: 64 });
+    const table = arena.alloc(64 * 100); // 64 rows of 100 floats, the first 32 of each used
+    table.forEach((_, i) => (table[i] = Math.cos(i * 0.21)));
+    const v = Float32Array.from({ length: 32 }, (_, i) => Math.sin(i));
+    const got = new Float32Array(64);
+    arena.matvec(table, 0, 64, 32, v, 0, got, 100);
+    got.forEach((x, r) => {
+      let s = 0;
+      for (let i = 0; i < 32; i++) s += table[r * 100 + i] * v[i];
+      expect(x).toBeCloseTo(s, 4);
+    });
+  });
+});
+
+describe('SimdArena fp32 kernels', () => {
+  it('multiplies matrices (sgemm), with row strides', () => {
+    const [m, k, n] = [12, 37, 48];
+    const arena = new SimdArena((m * 40 + k * 64 + m * 64) * 4 + 64);
+    const a = arena.alloc(m * 40); // lda 40
+    const b = arena.alloc(k * 64); // ldb 64
+    const c = arena.alloc(m * 64); // ldc 64
+    a.forEach((_, i) => (a[i] = Math.sin(i * 0.3)));
+    b.forEach((_, i) => (b[i] = Math.cos(i * 0.17)));
+    arena.sgemm(m, k, n, a, 40, b, 64, c, 64);
+    for (let r = 0; r < m; r++)
+      for (let j = 0; j < n; j++) {
+        let s = 0;
+        for (let i = 0; i < k; i++) s += a[r * 40 + i] * b[i * 64 + j];
+        expect(c[r * 64 + j]).toBeCloseTo(s, 4);
+      }
+  });
+
+  it('takes the softmax of rows', () => {
+    const arena = new SimdArena(3 * 24 * 4 + 16);
+    const x = arena.alloc(3 * 24);
+    const rows = [0, 1, 2].map((r) => Array.from({ length: 20 }, (_, i) => Math.sin(i * 1.3 + r) * 9 - (i === 5 ? Infinity : 0)));
+    rows.forEach((row, r) => x.set(row, r * 24));
+    arena.softmax(x, 3, 20, 24);
+    rows.forEach((row, r) => {
+      const max = Math.max(...row);
+      const e = row.map((v) => Math.exp(v - max));
+      const sum = e.reduce((p, q) => p + q, 0);
+      e.forEach((v, i) => expect(x[r * 24 + i]).toBeCloseTo(v / sum, 6));
+    });
+  });
+
+  it('applies GELU with erf', () => {
+    // erf: its Taylor series near 0, erfc's continued fraction further out (both ~1e-12)
+    const erf = (z: number) => {
+      const a = Math.abs(z);
+      if (a < 2.5) {
+        let term = z;
+        let sum = z;
+        for (let n = 1; n < 300; n++) {
+          term *= (-z * z) / n;
+          sum += term / (2 * n + 1);
+        }
+        return (2 / Math.sqrt(Math.PI)) * sum;
+      }
+      let f = 0;
+      for (let k = 60; k >= 1; k--) f = k / 2 / (a + f);
+      return Math.sign(z) * (1 - Math.exp(-a * a) / Math.sqrt(Math.PI) / (a + f));
+    };
+    const xs = Float32Array.from({ length: 400 }, (_, i) => (i - 200) / 25); // -8 … 8
+    const arena = new SimdArena(400 * 4 + 16);
+    const x = arena.alloc(400);
+    x.set(xs);
+    arena.gelu(x, 400);
+    let worst = 0;
+    xs.forEach((v, i) => (worst = Math.max(worst, Math.abs(x[i] - 0.5 * v * (1 + erf(v / Math.SQRT2))))));
+    expect(worst).toBeLessThan(1e-6);
+  });
+});
+
+describe('SimdArena qlinear and silu_mul', () => {
+  it('quantizes, multiplies and scales as int8LinearJs does, bit for bit', async () => {
+    const { packLinear, int8LinearJs } = await import('../src/layers');
+    const [k, n, rows] = [768, 2304, 2];
+    const arena = new SimdArena(k * n + 2 * n * 4 + (rows * (k + n) * 4) * 2 + 256, { maxK: k, maxN: n });
+    const w = Int8Array.from({ length: k * n }, (_, i) => ((i * 2654435761) >>> 24) - 128);
+    const scale = Float32Array.from({ length: n }, (_, j) => 0.001 + (j % 7) * 0.0003);
+    const L = packLinear(arena, [{ k, n, w, scale }]);
+    const x = arena.alloc(rows * k);
+    x.forEach((_, i) => (x[i] = Math.sin(i * 0.731) * 3 - 0.4));
+    const got = arena.alloc(rows * n);
+    const want = arena.alloc(rows * n);
+    arena.qlinear(x, rows, L, got);
+    int8LinearJs(arena, L, x, rows, want);
+    expect(got).toEqual(want);
+  });
+
+  it('applies silu(gate) · up', () => {
+    const n = 64;
+    const arena = new SimdArena(n * 3 * 4 + 64);
+    const src = arena.alloc(2 * n);
+    const dst = arena.alloc(n);
+    src.forEach((_, i) => (src[i] = (i < n ? (i - 32) / 3 : Math.cos(i))));
+    arena.siluMul(src, n, dst);
+    for (let j = 0; j < n; j++) {
+      const g = src[j];
+      expect(dst[j]).toBeCloseTo((g / (1 + Math.exp(-g))) * src[n + j], 5);
+    }
   });
 });

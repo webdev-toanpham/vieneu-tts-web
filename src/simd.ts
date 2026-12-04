@@ -1,9 +1,13 @@
-// Logits against the tied embedding tables with WebAssembly SIMD. Every frame reads the
-// whole audio table (16 × 1024 × 768 floats, 50 MB) to score the 16 codebooks; the JS loop
-// (model.ts matvec) spends about as long on it as the backbone step, this several times less.
+// Two WebAssembly SIMD kernels, with their data in the module's memory (which JS reads too,
+// so there is one copy). The module is a few hundred bytes, assembled here rather than
+// shipped as a binary.
 //
-// The tables live in the module's memory, which JS reads too (Embedder), so there is one
-// copy. The module is a few hundred bytes, assembled here rather than shipped as a binary.
+// - matvec: logits against the tied embedding tables. Every frame reads the whole audio
+//   table (16 × 1024 × 768 floats, 50 MB) to score the 16 codebooks; the JS loop (model.ts
+//   matvec) spends about as long on it as the backbone step, this several times less.
+// - qgemv: one row times an int8 matrix, int32 sums (i32x4.dot_i16x8_s), for the int8
+//   layers run here rather than in ONNX Runtime (acoustic.ts): 26 GMAC/s on one thread of
+//   an M4, where ONNX Runtime Web's int8 MatMul reaches 9 (16 on two threads).
 
 // ── Assembling the module ─────────────────────────────────────────────────────────────
 
@@ -35,25 +39,27 @@ const V128 = 0x7b;
 const get = (i: number) => [0x20, i];
 const set = (i: number) => [0x21, i];
 const i32 = (n: number) => [0x41, ...sleb(n)];
-const [ADD, SHL, GE_U, LT_U, F32_ADD] = [[0x6a], [0x74], [0x4f], [0x49], [0x92]];
+const [ADD, MUL, SHL, GE_U, LT_U, F32_ADD] = [[0x6a], [0x6c], [0x74], [0x4f], [0x49], [0x92]];
 const [BLOCK, LOOP, END] = [[0x02, 0x40], [0x03, 0x40], [0x0b]];
 const brIf = (depth: number) => [0x0d, depth];
 const br = (depth: number) => [0x0c, depth];
 const simd = (op: number, ...imm: number[]) => [0xfd, ...uleb(op), ...imm];
 const v128Load = (offset: number) => simd(0x00, 4, ...uleb(offset)); // align 16
+const v128Store = (offset: number) => simd(0x0b, 4, ...uleb(offset));
+const [EXTEND_LOW, EXTEND_HIGH, DOT, I32X4_ADD] = [simd(0x87), simd(0x88), simd(0xba), simd(0xae)]; // i16x8.extend_*_i8x16_s, i32x4.dot_i16x8_s, i32x4.add
 const V128_ZERO = simd(0x0c, ...new Array(16).fill(0));
 const F32X4_ADD = simd(0xe4);
 const F32X4_MUL = simd(0xe6);
 const lane = (l: number) => simd(0x1f, l); // f32x4.extract_lane
 const F32_STORE = [0x38, 2, 0]; // align 4, offset 0
 
-// matvec(table, rows, h, vec, out): out[r] = table[r] · vec for r < rows; rows of h floats,
-// h a multiple of 16; byte offsets. Four f32x4 accumulators per row.
-const [TABLE, ROWS, H, VEC, OUT, ROW, STOP, P, V, BYTES, A0] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+// matvec(table, rows, h, vec, out, stride): out[r] = table[r] · vec for r < rows; rows of h
+// floats `stride` bytes apart, h a multiple of 16; byte offsets. Four f32x4 accumulators.
+const [TABLE, ROWS, H, VEC, OUT, STRIDE, ROW, STOP, P, V, BYTES, ROW_END, A0] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
 const A = [A0, A0 + 1, A0 + 2, A0 + 3];
-const body = [
+const matvecBody = [
   ...vec([
-    [5, I32], // ROW, STOP, P, V, BYTES
+    [6, I32], // ROW, STOP, P, V, BYTES, ROW_END
     [4, V128], // A0..A3
   ]),
   ...get(H), ...i32(2), ...SHL, ...set(BYTES),
@@ -65,12 +71,13 @@ const body = [
   ...A.flatMap((a) => [...V128_ZERO, ...set(a)]),
   ...get(ROW), ...set(P),
   ...get(VEC), ...set(V),
-  ...get(ROW), ...get(BYTES), ...ADD, ...set(ROW), // ROW: the end of this row
+  ...get(ROW), ...get(BYTES), ...ADD, ...set(ROW_END),
+  ...get(ROW), ...get(STRIDE), ...ADD, ...set(ROW), // the next row
   ...LOOP,
   ...A.flatMap((a, k) => [...get(a), ...get(P), ...v128Load(16 * k), ...get(V), ...v128Load(16 * k), ...F32X4_MUL, ...F32X4_ADD, ...set(a)]),
   ...get(P), ...i32(64), ...ADD, ...set(P),
   ...get(V), ...i32(64), ...ADD, ...set(V),
-  ...get(P), ...get(ROW), ...LT_U, ...brIf(0),
+  ...get(P), ...get(ROW_END), ...LT_U, ...brIf(0),
   ...END,
   ...get(A[0]), ...get(A[1]), ...F32X4_ADD, ...get(A[2]), ...get(A[3]), ...F32X4_ADD, ...F32X4_ADD, ...set(A[0]),
   ...get(OUT),
@@ -83,58 +90,512 @@ const body = [
   ...END,
 ];
 
-/** The module: imports its memory (env.memory), exports matvec. */
+// qgemv(x, w, out, k, blocks): out[n] = Σ_k x[k]·w[k][n] as int32, for n < 16·blocks.
+// x: k/2 vectors, each an int16 pair (x[2i], x[2i+1]) four times (packX); w: int8, packed by
+// packInt8: per group of 4 columns, per 4 rows, 16 bytes = the (row, row+1) pairs of the 4
+// columns, then the (row+2, row+3) pairs. Four groups (16 columns) at a time, k a multiple of 4.
+const [QX, QW, QOUT, QK, QBLOCKS, BLK, WP0, XP, WP, WS, XEND] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+const ACC = [11, 12, 13, 14];
+const [XA, XB, T] = [15, 16, 17];
+const group = (j: number) => [
+  ...get(ACC[j]),
+  ...get(WP), ...v128Load(0), ...set(T),
+  ...get(T), ...EXTEND_LOW, ...get(XA), ...DOT, ...I32X4_ADD,
+  ...get(T), ...EXTEND_HIGH, ...get(XB), ...DOT, ...I32X4_ADD,
+  ...set(ACC[j]),
+  ...get(WP), ...get(WS), ...ADD, ...set(WP),
+];
+const qgemvBody = [
+  ...vec([
+    [6, I32], // BLK, WP0, XP, WP, WS, XEND
+    [7, V128], // ACC ×4, XA, XB, T
+  ]),
+  ...get(QK), ...i32(4), ...MUL, ...set(WS), // bytes of a group of 4 columns
+  ...get(QX), ...get(QK), ...i32(8), ...MUL, ...ADD, ...set(XEND),
+  ...i32(0), ...set(BLK),
+  ...BLOCK,
+  ...LOOP,
+  ...get(BLK), ...get(QBLOCKS), ...GE_U, ...brIf(1),
+  ...ACC.flatMap((a) => [...V128_ZERO, ...set(a)]),
+  ...get(QW), ...get(BLK), ...get(WS), ...MUL, ...i32(4), ...MUL, ...ADD, ...set(WP0),
+  ...get(QX), ...set(XP),
+  ...LOOP,
+  ...get(XP), ...v128Load(0), ...set(XA),
+  ...get(XP), ...v128Load(16), ...set(XB),
+  ...get(WP0), ...set(WP),
+  ...group(0), ...group(1), ...group(2), ...group(3),
+  ...get(WP0), ...i32(16), ...ADD, ...set(WP0),
+  ...get(XP), ...i32(32), ...ADD, ...set(XP),
+  ...get(XP), ...get(XEND), ...LT_U, ...brIf(0),
+  ...END,
+  ...ACC.flatMap((a, j) => [...get(QOUT), ...get(BLK), ...i32(64), ...MUL, ...ADD, ...get(a), ...v128Store(16 * j)]),
+  ...get(BLK), ...i32(1), ...ADD, ...set(BLK),
+  ...br(0),
+  ...END,
+  ...END,
+  ...END,
+];
+
+// ── fp32 kernels for the codec (moss.ts) ──────────────────────────────────────────────
+
+const F32 = 0x7d;
+const fconst = (v: number) => simd(0x0c, ...new Uint8Array(new Float32Array([v, v, v, v]).buffer));
+const iconst = (v: number) => simd(0x0c, ...new Uint8Array(new Int32Array([v, v, v, v]).buffer));
+const v128Splat32 = (offset: number) => simd(0x09, 2, ...uleb(offset)); // v128.load32_splat
+const [F32X4_SUB, F32X4_DIV, F32X4_MIN, F32X4_MAX, F32X4_ABS, F32X4_NEAREST] = [simd(0xe5), simd(0xe7), simd(0xe8), simd(0xe9), simd(0xe0), simd(0x6a)];
+const [I32X4_TRUNC, I32X4_SHL, V128_AND, V128_XOR, F32X4_SPLAT] = [simd(0xf8), simd(0xab), simd(0x4e), simd(0x51), simd(0x13)];
+const [F32_MIN, F32_MAX, F32_SUB, F32_DIV, F32_EQ, F32_NEAREST, SELECT] = [[0x96], [0x97], [0x93], [0x95], [0x5b], [0x90], [0x1b]];
+const [I32_AND, I32_OR, I32_SHR_U, CALL] = [[0x71], [0x72], [0x76], 0x10];
+const f32c = (v: number) => [0x43, ...new Uint8Array(new Float32Array([v]).buffer)];
+const [I32X4_SPLAT, F32X4_CONVERT] = [simd(0x11), simd(0xfa)];
+const ilane = (l: number) => simd(0x1b, l); // i32x4.extract_lane
+
+/**
+ * exp of the f32x4 in local `x`, left on the stack, Cephes' expf: x = n·ln2 + r, e^r by a
+ * degree-6 polynomial, 2^n built in the exponent bits. `t` and `n` are scratch v128 locals.
+ * x is held to [-87.3, 88.4]: ~1e-38 rather than 0 below, ~2.6e38 rather than ∞ above.
+ */
+const vexp = (x: number, t: number, n: number) => [
+  ...get(x), ...fconst(-87.33654), ...F32X4_MAX, ...fconst(88.37626), ...F32X4_MIN, ...set(x),
+  ...get(x), ...fconst(1.44269504088896341), ...F32X4_MUL, ...F32X4_NEAREST, ...set(n), // n (as float)
+  ...get(x), ...get(n), ...fconst(0.693359375), ...F32X4_MUL, ...F32X4_SUB, ...get(n), ...fconst(-2.12194440e-4), ...F32X4_MUL, ...F32X4_SUB, ...set(x), // r
+  ...fconst(1.9875691500e-4), ...get(x), ...F32X4_MUL, ...fconst(1.3981999507e-3), ...F32X4_ADD,
+  ...get(x), ...F32X4_MUL, ...fconst(8.3334519073e-3), ...F32X4_ADD,
+  ...get(x), ...F32X4_MUL, ...fconst(4.1665795894e-2), ...F32X4_ADD,
+  ...get(x), ...F32X4_MUL, ...fconst(1.6666665459e-1), ...F32X4_ADD,
+  ...get(x), ...F32X4_MUL, ...fconst(5.0000001201e-1), ...F32X4_ADD,
+  ...get(x), ...get(x), ...F32X4_MUL, ...F32X4_MUL, ...get(x), ...F32X4_ADD, ...fconst(1), ...F32X4_ADD, ...set(t), // e^r
+  ...get(n), ...I32X4_TRUNC, ...iconst(127), ...I32X4_ADD, ...i32(23), ...I32X4_SHL, // 2^n
+  ...get(t), ...F32X4_MUL,
+];
+
+// sgemm(a, b, c, m, k, n, lda, ldb, ldc): c = a·b (m × k times k × n), m % 4 == 0, n % 16 == 0;
+// byte offsets and row strides. 4 rows × 16 columns at a time: 16 f32x4 sums.
+const [GA, GB, GC, GM, GK, GN, LDA, LDB, LDC] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+const [PROW, COL, CROW, PA0, PA1, PA2, PA3, PB, PC, AEND, ROWSEND, COLSEND] = [9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
+const SUMS = Array.from({ length: 16 }, (_, i) => 21 + i);
+const [BV, AV] = [[37, 38, 39, 40], 41];
+const PA = [PA0, PA1, PA2, PA3];
+const sgemmBody = [
+  ...vec([
+    [12, I32],
+    [21, V128],
+  ]),
+  ...get(GA), ...set(PROW), ...get(GC), ...set(CROW),
+  ...get(GA), ...get(GM), ...get(LDA), ...MUL, ...ADD, ...set(ROWSEND),
+  ...get(GN), ...i32(4), ...MUL, ...set(COLSEND),
+  ...BLOCK,
+  ...LOOP,
+  ...get(PROW), ...get(ROWSEND), ...GE_U, ...brIf(1),
+  ...i32(0), ...set(COL),
+  ...BLOCK,
+  ...LOOP,
+  ...get(COL), ...get(COLSEND), ...GE_U, ...brIf(1),
+  ...SUMS.flatMap((a) => [...V128_ZERO, ...set(a)]),
+  ...get(PROW), ...set(PA0), ...get(PA0), ...get(LDA), ...ADD, ...set(PA1), ...get(PA1), ...get(LDA), ...ADD, ...set(PA2), ...get(PA2), ...get(LDA), ...ADD, ...set(PA3),
+  ...get(PROW), ...get(GK), ...i32(4), ...MUL, ...ADD, ...set(AEND),
+  ...get(GB), ...get(COL), ...ADD, ...set(PB),
+  ...LOOP,
+  ...BV.flatMap((b, c) => [...get(PB), ...v128Load(16 * c), ...set(b)]),
+  ...PA.flatMap((pa, r) => [...get(pa), ...v128Splat32(0), ...set(AV), ...BV.flatMap((b, c) => [...get(SUMS[r * 4 + c]), ...get(AV), ...get(b), ...F32X4_MUL, ...F32X4_ADD, ...set(SUMS[r * 4 + c])])]),
+  ...PA.flatMap((pa) => [...get(pa), ...i32(4), ...ADD, ...set(pa)]),
+  ...get(PB), ...get(LDB), ...ADD, ...set(PB),
+  ...get(PA0), ...get(AEND), ...LT_U, ...brIf(0),
+  ...END,
+  ...get(CROW), ...get(COL), ...ADD, ...set(PC),
+  ...[0, 1, 2, 3].flatMap((r) => [...[0, 1, 2, 3].flatMap((c) => [...get(PC), ...get(SUMS[r * 4 + c]), ...v128Store(16 * c)]), ...get(PC), ...get(LDC), ...ADD, ...set(PC)]),
+  ...get(COL), ...i32(64), ...ADD, ...set(COL),
+  ...br(0),
+  ...END,
+  ...END,
+  ...get(PROW), ...get(LDA), ...i32(4), ...MUL, ...ADD, ...set(PROW),
+  ...get(CROW), ...get(LDC), ...i32(4), ...MUL, ...ADD, ...set(CROW),
+  ...br(0),
+  ...END,
+  ...END,
+  ...END,
+];
+
+// softmax(p, rows, n, ld): each of `rows` rows (`ld` bytes apart) of n floats (n % 4 == 0)
+// becomes softmax of itself: exp(x - max) / sum.
+const [SP, SROWS, SN, SLD, SROW, SEND, SQ, SR] = [0, 1, 2, 3, 4, 5, 6, 7];
+const [SM, SS, SX, ST, SNN] = [8, 9, 10, 11, 12];
+const [SMAX, SSUM] = [13, 14];
+const hmax = (v: number) => [...get(v), ...lane(0), ...get(v), ...lane(1), ...F32_MAX, ...get(v), ...lane(2), ...get(v), ...lane(3), ...F32_MAX, ...F32_MAX];
+const hsum = (v: number) => [...get(v), ...lane(0), ...get(v), ...lane(1), ...F32_ADD, ...get(v), ...lane(2), ...get(v), ...lane(3), ...F32_ADD, ...F32_ADD];
+const softmaxBody = [
+  ...vec([
+    [4, I32], // SROW, SEND, SQ, SR
+    [5, V128], // SM, SS, SX, ST, SNN
+    [2, F32], // SMAX, SSUM
+  ]),
+  ...get(SP), ...set(SROW),
+  ...i32(0), ...set(SR),
+  ...BLOCK,
+  ...LOOP,
+  ...get(SR), ...get(SROWS), ...GE_U, ...brIf(1),
+  ...get(SROW), ...get(SN), ...i32(4), ...MUL, ...ADD, ...set(SEND),
+  // max
+  ...fconst(-Infinity), ...set(SM),
+  ...get(SROW), ...set(SQ),
+  ...LOOP,
+  ...get(SM), ...get(SQ), ...v128Load(0), ...F32X4_MAX, ...set(SM),
+  ...get(SQ), ...i32(16), ...ADD, ...set(SQ),
+  ...get(SQ), ...get(SEND), ...LT_U, ...brIf(0),
+  ...END,
+  ...hmax(SM), ...set(SMAX), ...get(SMAX), ...F32X4_SPLAT, ...set(SM),
+  // exp(x - max), and their sum
+  ...V128_ZERO, ...set(SS),
+  ...get(SROW), ...set(SQ),
+  ...LOOP,
+  ...get(SQ), ...v128Load(0), ...get(SM), ...F32X4_SUB, ...set(SX),
+  ...vexp(SX, ST, SNN), ...set(SX),
+  ...get(SQ), ...get(SX), ...v128Store(0),
+  ...get(SS), ...get(SX), ...F32X4_ADD, ...set(SS),
+  ...get(SQ), ...i32(16), ...ADD, ...set(SQ),
+  ...get(SQ), ...get(SEND), ...LT_U, ...brIf(0),
+  ...END,
+  ...hsum(SS), ...set(SSUM), ...get(SSUM), ...F32X4_SPLAT, ...set(SS),
+  // / sum
+  ...get(SROW), ...set(SQ),
+  ...LOOP,
+  ...get(SQ), ...get(SQ), ...v128Load(0), ...get(SS), ...F32X4_DIV, ...v128Store(0),
+  ...get(SQ), ...i32(16), ...ADD, ...set(SQ),
+  ...get(SQ), ...get(SEND), ...LT_U, ...brIf(0),
+  ...END,
+  ...get(SROW), ...get(SLD), ...ADD, ...set(SROW),
+  ...get(SR), ...i32(1), ...ADD, ...set(SR),
+  ...br(0),
+  ...END,
+  ...END,
+  ...END,
+];
+
+// gelu(p, n): x · (1 + erf(x / √2)) / 2 in place, n % 4 == 0, as the graph's Div, Erf, Add,
+// Mul, Mul. erf: Abramowitz & Stegun 7.1.26 (within 1.5e-7).
+const [EP, EN, EQ, EEND] = [0, 1, 2, 3];
+const [EX, EZ, EA, ET, EE, ETMP, ENN] = [4, 5, 6, 7, 8, 9, 10];
+const geluBody = [
+  ...vec([
+    [2, I32], // EQ, EEND
+    [7, V128],
+  ]),
+  ...get(EP), ...set(EQ),
+  ...get(EP), ...get(EN), ...i32(4), ...MUL, ...ADD, ...set(EEND),
+  ...BLOCK,
+  ...LOOP,
+  ...get(EQ), ...get(EEND), ...GE_U, ...brIf(1),
+  ...get(EQ), ...v128Load(0), ...set(EX),
+  ...get(EX), ...fconst(1.4142135381698608), ...F32X4_DIV, ...set(EZ),
+  ...get(EZ), ...F32X4_ABS, ...set(EA),
+  ...fconst(1), ...fconst(1), ...fconst(0.3275911), ...get(EA), ...F32X4_MUL, ...F32X4_ADD, ...F32X4_DIV, ...set(ET), // t = 1 / (1 + p|z|)
+  ...fconst(1.061405429), ...get(ET), ...F32X4_MUL, ...fconst(-1.453152027), ...F32X4_ADD,
+  ...get(ET), ...F32X4_MUL, ...fconst(1.421413741), ...F32X4_ADD,
+  ...get(ET), ...F32X4_MUL, ...fconst(-0.284496736), ...F32X4_ADD,
+  ...get(ET), ...F32X4_MUL, ...fconst(0.254829592), ...F32X4_ADD,
+  ...get(ET), ...F32X4_MUL, ...set(ET), // the polynomial
+  ...V128_ZERO, ...get(EA), ...get(EA), ...F32X4_MUL, ...F32X4_SUB, ...set(EE),
+  ...vexp(EE, ETMP, ENN), ...set(EE), // e^(-z²)
+  ...fconst(1), ...get(ET), ...get(EE), ...F32X4_MUL, ...F32X4_SUB, // erf(|z|)
+  ...get(EZ), ...iconst(-0x80000000), ...V128_AND, ...V128_XOR, // with the sign of z
+  ...fconst(1), ...F32X4_ADD, ...get(EX), ...F32X4_MUL, ...fconst(0.5), ...F32X4_MUL, ...set(EX),
+  ...get(EQ), ...get(EX), ...v128Store(0),
+  ...get(EQ), ...i32(16), ...ADD, ...set(EQ),
+  ...br(0),
+  ...END,
+  ...END,
+  ...END,
+];
+
+// qlinear(x, rows, k, w, n, wscale, out, pairs, acc): out = int8(x) · w, the whole of x (rows
+// × k floats) quantized at once like DynamicQuantizeLinear (uint8, one scale and zero point,
+// rounding half to even), each row multiplied by qgemv, the int32 sums scaled back: sum ·
+// (scale · wscale[j]). `pairs` and `acc` are qgemv's scratch. k % 4 == 0, n % 16 == 0.
+const [QLX, QLROWS, QLK, QLW, QLN, QLWS, QLOUT, QLPAIRS, QLACC] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+const [QP, QEND, QR, QPP, QROWX, QOUTP] = [9, 10, 11, 12, 13, 14];
+const [QMIN, QMAX, QSCALE, QZP] = [15, 16, 17, 18];
+const [QVA, QVB, QVS, QVZ, QVQ] = [19, 20, 21, 22, 23];
+const pairOf = (a: number, b: number) => [...get(QVQ), ...ilane(a), ...i32(0xffff), ...I32_AND, ...get(QVQ), ...ilane(b), ...i32(16), ...SHL, ...I32_OR, ...I32X4_SPLAT];
+const qlinearBody = [
+  ...vec([
+    [6, I32],
+    [4, F32],
+    [5, V128],
+  ]),
+  // the range of x, zero included
+  ...V128_ZERO, ...set(QVA), ...V128_ZERO, ...set(QVB),
+  ...get(QLX), ...set(QP),
+  ...get(QLX), ...get(QLROWS), ...get(QLK), ...MUL, ...i32(4), ...MUL, ...ADD, ...set(QEND),
+  ...BLOCK,
+  ...LOOP,
+  ...get(QP), ...get(QEND), ...GE_U, ...brIf(1),
+  ...get(QVA), ...get(QP), ...v128Load(0), ...F32X4_MIN, ...set(QVA),
+  ...get(QVB), ...get(QP), ...v128Load(0), ...F32X4_MAX, ...set(QVB),
+  ...get(QP), ...i32(16), ...ADD, ...set(QP),
+  ...br(0),
+  ...END,
+  ...END,
+  ...get(QVA), ...lane(0), ...get(QVA), ...lane(1), ...F32_MIN, ...get(QVA), ...lane(2), ...get(QVA), ...lane(3), ...F32_MIN, ...F32_MIN, ...set(QMIN),
+  ...get(QVB), ...lane(0), ...get(QVB), ...lane(1), ...F32_MAX, ...get(QVB), ...lane(2), ...get(QVB), ...lane(3), ...F32_MAX, ...F32_MAX, ...set(QMAX),
+  // scale = (max - min) / 255 (1 if they are equal); zero point = round(clamp(-min / scale))
+  ...f32c(1), ...get(QMAX), ...get(QMIN), ...F32_SUB, ...f32c(255), ...F32_DIV, ...get(QMAX), ...get(QMIN), ...F32_EQ, ...SELECT, ...set(QSCALE),
+  ...f32c(0), ...get(QMIN), ...get(QSCALE), ...F32_DIV, ...F32_SUB, ...f32c(0), ...F32_MAX, ...f32c(255), ...F32_MIN, ...F32_NEAREST, ...set(QZP),
+  ...get(QSCALE), ...F32X4_SPLAT, ...set(QVS),
+  ...get(QZP), ...F32X4_SPLAT, ...set(QVZ),
+  // row by row: quantize into pairs, qgemv, scale back
+  ...i32(0), ...set(QR),
+  ...get(QLX), ...set(QROWX),
+  ...get(QLOUT), ...set(QOUTP),
+  ...BLOCK,
+  ...LOOP,
+  ...get(QR), ...get(QLROWS), ...GE_U, ...brIf(1),
+  ...get(QROWX), ...set(QP),
+  ...get(QROWX), ...get(QLK), ...i32(4), ...MUL, ...ADD, ...set(QEND),
+  ...get(QLPAIRS), ...set(QPP),
+  ...BLOCK,
+  ...LOOP,
+  ...get(QP), ...get(QEND), ...GE_U, ...brIf(1),
+  ...get(QP), ...v128Load(0), ...get(QVS), ...F32X4_DIV, ...F32X4_NEAREST, ...get(QVZ), ...F32X4_ADD,
+  ...V128_ZERO, ...F32X4_MAX, ...fconst(255), ...F32X4_MIN, ...get(QVZ), ...F32X4_SUB, ...I32X4_TRUNC, ...set(QVQ),
+  ...get(QPP), ...pairOf(0, 1), ...v128Store(0),
+  ...get(QPP), ...pairOf(2, 3), ...v128Store(16),
+  ...get(QP), ...i32(16), ...ADD, ...set(QP),
+  ...get(QPP), ...i32(32), ...ADD, ...set(QPP),
+  ...br(0),
+  ...END,
+  ...END,
+  ...get(QLPAIRS), ...get(QLW), ...get(QLACC), ...get(QLK), ...get(QLN), ...i32(4), ...I32_SHR_U, CALL, 1, // qgemv
+  ...i32(0), ...set(QP),
+  ...get(QLN), ...i32(4), ...MUL, ...set(QEND),
+  ...BLOCK,
+  ...LOOP,
+  ...get(QP), ...get(QEND), ...GE_U, ...brIf(1),
+  ...get(QOUTP), ...get(QP), ...ADD,
+  ...get(QLACC), ...get(QP), ...ADD, ...v128Load(0), ...F32X4_CONVERT,
+  ...get(QVS), ...get(QLWS), ...get(QP), ...ADD, ...v128Load(0), ...F32X4_MUL, ...F32X4_MUL,
+  ...v128Store(0),
+  ...get(QP), ...i32(16), ...ADD, ...set(QP),
+  ...br(0),
+  ...END,
+  ...END,
+  ...get(QROWX), ...get(QLK), ...i32(4), ...MUL, ...ADD, ...set(QROWX),
+  ...get(QOUTP), ...get(QLN), ...i32(4), ...MUL, ...ADD, ...set(QOUTP),
+  ...get(QR), ...i32(1), ...ADD, ...set(QR),
+  ...br(0),
+  ...END,
+  ...END,
+  ...END,
+];
+
+// silu_mul(src, n, dst): dst[j] = silu(src[j]) · src[n + j] (gate | up side by side), as the
+// graph's Sigmoid, Mul, Mul; n % 4 == 0.
+const [MSRC, MN, MDST, MP, MEND] = [0, 1, 2, 3, 4];
+const [MG, MS, MT, MNN] = [5, 6, 7, 8];
+const siluBody = [
+  ...vec([
+    [2, I32],
+    [4, V128],
+  ]),
+  ...i32(0), ...set(MP),
+  ...get(MN), ...i32(4), ...MUL, ...set(MEND),
+  ...BLOCK,
+  ...LOOP,
+  ...get(MP), ...get(MEND), ...GE_U, ...brIf(1),
+  ...get(MSRC), ...get(MP), ...ADD, ...v128Load(0), ...set(MG),
+  ...V128_ZERO, ...get(MG), ...F32X4_SUB, ...set(MS),
+  ...vexp(MS, MT, MNN), ...set(MS), // e^-g
+  ...fconst(1), ...fconst(1), ...get(MS), ...F32X4_ADD, ...F32X4_DIV, ...set(MS), // sigmoid
+  ...get(MDST), ...get(MP), ...ADD,
+  ...get(MG), ...get(MS), ...F32X4_MUL,
+  ...get(MSRC), ...get(MEND), ...ADD, ...get(MP), ...ADD, ...v128Load(0), ...F32X4_MUL,
+  ...v128Store(0),
+  ...get(MP), ...i32(16), ...ADD, ...set(MP),
+  ...br(0),
+  ...END,
+  ...END,
+  ...END,
+];
+
+const fnType = (params: number) => [0x60, ...vec(new Array(params).fill([I32])), ...vec([])];
+
+/** The module: imports its memory (env.memory), exports matvec, qgemv, sgemm, softmax, gelu, qlinear, silu_mul. */
 export const MATVEC_WASM = Uint8Array.from([
   ...[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
-  ...section(1, vec([[0x60, ...vec([[I32], [I32], [I32], [I32], [I32]]), ...vec([])]])), // type: (i32 ×5) → ()
+  // types by their number of i32 parameters
+  ...section(1, vec([fnType(5), fnType(6), fnType(9), fnType(4), fnType(2), fnType(3)])),
   ...section(2, vec([[...str('env'), ...str('memory'), 0x02, 0x00, 1]])), // import memory, min 1 page
-  ...section(3, vec([[0]])), // function 0 has type 0
-  ...section(7, vec([[...str('matvec'), 0x00, 0]])), // export it
-  ...section(10, vec([[...uleb(body.length), ...body]])),
+  ...section(3, vec([[1], [0], [2], [3], [4], [2], [5]])), // matvec, qgemv, sgemm, softmax, gelu, qlinear, silu_mul
+  ...section(7, vec(['matvec', 'qgemv', 'sgemm', 'softmax', 'gelu', 'qlinear', 'silu_mul'].map((name, i) => [...str(name), 0x00, i]))),
+  ...section(
+    10,
+    vec([matvecBody, qgemvBody, sgemmBody, softmaxBody, geluBody, qlinearBody, siluBody].map((b) => [...uleb(b.length), ...b])),
+  ),
 ]);
 
 // ── The tables in WebAssembly memory ──────────────────────────────────────────────────
 
 const PAGE = 65536;
 
+/** Sizes of an arena's scratch space. */
+export interface ArenaScratch {
+  /** Longest of matvec's vectors (a multiple of 16). */
+  h?: number;
+  /** Most matvec results. */
+  maxRows?: number;
+  /** Most qgemv rows (k) and columns (n). */
+  maxK?: number;
+  maxN?: number;
+}
+
 /**
- * Float arrays in one WebAssembly memory, and matvec over them. Sized once: the memory
- * never grows, so the arrays stay valid.
+ * Arrays in one WebAssembly memory, and the kernels over them. Sized once: the memory never
+ * grows, so the arrays stay valid.
  */
 export class SimdArena {
   private readonly memory: WebAssembly.Memory;
-  private readonly run: (table: number, rows: number, h: number, vec: number, out: number) => void;
+  private readonly runMatvec: (table: number, rows: number, h: number, vec: number, out: number, stride: number) => void;
+  private readonly runQgemv: (x: number, w: number, out: number, k: number, blocks: number) => void;
+  private readonly runSgemm: (a: number, b: number, c: number, m: number, k: number, n: number, lda: number, ldb: number, ldc: number) => void;
+  private readonly runSoftmax: (p: number, rows: number, n: number, ld: number) => void;
+  private readonly runGelu: (p: number, n: number) => void;
+  private readonly runQlinear: (x: number, rows: number, k: number, w: number, n: number, ws: number, out: number, pairs: number, acc: number) => void;
+  private readonly runSilu: (src: number, n: number, dst: number) => void;
   private at = 0;
   private readonly end: number;
   private readonly vec: Float32Array;
   private readonly out: Float32Array;
+  private readonly xPairs: Int16Array;
+  private readonly qOut: Int32Array;
 
-  /** Room for `floats` floats of tables, plus scratch for vectors of `h` and up to `maxRows` results. */
-  constructor(floats: number, h: number, maxRows: number) {
+  /** Room for `bytes` of arrays (each aligned to 16 bytes: count 16 more each), plus scratch. */
+  constructor(bytes: number, { h = 0, maxRows = 0, maxK = 0, maxN = 0 }: ArenaScratch = {}) {
     if (h % 16) throw new Error('simd: h must be a multiple of 16');
-    this.end = (floats + h + maxRows) * 4 + 64; // + room to align the scratch arrays
+    this.end = bytes + (h + maxRows + maxN) * 4 + maxK * 8 + 4 * 16; // + room to align the scratch arrays
     const pages = Math.ceil(this.end / PAGE);
     this.memory = new WebAssembly.Memory({ initial: pages, maximum: pages }); // never grows
     const instance = new WebAssembly.Instance(new WebAssembly.Module(MATVEC_WASM), { env: { memory: this.memory } });
-    this.run = instance.exports.matvec as SimdArena['run'];
+    this.runMatvec = instance.exports.matvec as SimdArena['runMatvec'];
+    this.runQgemv = instance.exports.qgemv as SimdArena['runQgemv'];
+    this.runSgemm = instance.exports.sgemm as SimdArena['runSgemm'];
+    this.runSoftmax = instance.exports.softmax as SimdArena['runSoftmax'];
+    this.runGelu = instance.exports.gelu as SimdArena['runGelu'];
+    this.runQlinear = instance.exports.qlinear as SimdArena['runQlinear'];
+    this.runSilu = instance.exports.silu_mul as SimdArena['runSilu'];
     this.vec = this.alloc(h);
     this.out = this.alloc(maxRows);
+    const x = this.bytes(maxK * 8);
+    this.xPairs = new Int16Array(x, x.offset, maxK * 4);
+    const q = this.bytes(maxN * 4);
+    this.qOut = new Int32Array(q, q.offset, maxN);
+  }
+
+  private bytes(length: number): ArrayBuffer & { offset: number } {
+    const at = Math.ceil(this.at / 16) * 16;
+    if (at + length > this.end) throw new Error('simd: arena full');
+    this.at = at + length;
+    return Object.assign(this.memory.buffer, { offset: at });
   }
 
   /** A zeroed array of `length` floats in the arena. */
   alloc(length: number): Float32Array {
-    const at = Math.ceil(this.at / 16) * 16;
-    if (at + length * 4 > this.end) throw new Error('simd: arena full');
-    this.at = at + length * 4;
-    return new Float32Array(this.memory.buffer, at, length);
+    const b = this.bytes(length * 4);
+    return new Float32Array(b, b.offset, length);
   }
 
-  /** Same as model.ts matvec; `table` must be an array of this arena. */
-  matvec(table: Float32Array, base: number, rows: number, H: number, vec: Float32Array, vo: number, out: Float32Array): void {
+  /** A zeroed array of `length` int8 in the arena. */
+  allocInt8(length: number): Int8Array {
+    const b = this.bytes(length);
+    return new Int8Array(b, b.offset, length);
+  }
+
+  /**
+   * Same as model.ts matvec, with rows `stride` floats apart (default H, i.e. contiguous);
+   * `table` must be an array of this arena, H a multiple of 16.
+   */
+  matvec(table: Float32Array, base: number, rows: number, H: number, vec: Float32Array, vo: number, out: Float32Array, stride = H): void {
     if (table.buffer !== this.memory.buffer) throw new Error('simd: table outside the arena');
-    if (H !== this.vec.length || rows > this.out.length) throw new Error('simd: sizes');
+    if (H % 16 || H > this.vec.length || rows > this.out.length) throw new Error('simd: sizes');
     this.vec.set(vec.subarray(vo, vo + H));
-    this.run(table.byteOffset + base * 4, rows, H, this.vec.byteOffset, this.out.byteOffset);
+    this.runMatvec(table.byteOffset + base * 4, rows, H, this.vec.byteOffset, this.out.byteOffset, stride * 4);
     out.set(this.out.subarray(0, rows));
+  }
+
+  /** `w` (k × n int8, row-major, as ONNX stores a MatMul's B) laid out for qgemv, in the arena. */
+  packInt8(w: Int8Array, k: number, n: number): Int8Array {
+    if (k % 4 || n % 16) throw new Error('simd: qgemv needs k % 4 == 0 and n % 16 == 0');
+    const out = this.allocInt8(k * n);
+    let at = 0;
+    for (let g = 0; g < n; g += 4)
+      for (let r = 0; r < k; r += 4)
+        for (const rr of [r, r + 2])
+          for (let c = g; c < g + 4; c++) {
+            out[at++] = w[rr * n + c];
+            out[at++] = w[(rr + 1) * n + c];
+          }
+    return out;
+  }
+
+  /**
+   * out[j] = Σ_i x[i]·w[i][j] (exact, int32) for one row `x` of k int16 values (|x| < 2^15,
+   * so that two products fit an int32) and `w` packed by packInt8 (k × n).
+   */
+  qgemv(x: Int16Array, w: Int8Array, k: number, n: number, out: Int32Array): void {
+    if (w.buffer !== this.memory.buffer) throw new Error('simd: weights outside the arena');
+    if (k * 4 > this.xPairs.length || n > this.qOut.length || w.length !== k * n) throw new Error('simd: sizes');
+    const p = this.xPairs;
+    for (let i = 0; i < k; i += 2) {
+      const at = i * 4;
+      p[at] = p[at + 2] = p[at + 4] = p[at + 6] = x[i];
+      p[at + 1] = p[at + 3] = p[at + 5] = p[at + 7] = x[i + 1];
+    }
+    this.runQgemv(p.byteOffset, w.byteOffset, this.qOut.byteOffset, k, n / 16);
+    out.set(this.qOut.subarray(0, n));
+  }
+
+  private own(...arrays: Float32Array[]): void {
+    for (const x of arrays) if (x.buffer !== this.memory.buffer) throw new Error('simd: array outside the arena');
+  }
+
+  /**
+   * c = a · b, fp32: m × k times k × n, rows `lda`, `ldb`, `ldc` floats apart; `a`, `b`, `c`
+   * views of this arena starting at their first element. m % 4 == 0, n % 16 == 0.
+   */
+  sgemm(m: number, k: number, n: number, a: Float32Array, lda: number, b: Float32Array, ldb: number, c: Float32Array, ldc: number): void {
+    this.own(a, b, c);
+    if (m % 4 || n % 16) throw new Error('simd: sgemm needs m % 4 == 0 and n % 16 == 0');
+    if (m && n && k) this.runSgemm(a.byteOffset, b.byteOffset, c.byteOffset, m, k, n, lda * 4, ldb * 4, ldc * 4);
+  }
+
+  /** Softmax of each of `rows` rows of n floats (n % 4 == 0), `ld` floats apart, in place. */
+  softmax(x: Float32Array, rows: number, n: number, ld: number): void {
+    this.own(x);
+    if (n % 4) throw new Error('simd: softmax needs n % 4 == 0');
+    this.runSoftmax(x.byteOffset, rows, n, ld * 4);
+  }
+
+  /**
+   * out (rows × n) = int8(x) · w: x (rows × k) quantized at once (DynamicQuantizeLinear), w
+   * packed by packInt8 (k × n, one scale per column in `scale`), as layers.ts int8Linear.
+   * All in this arena; k % 4 == 0, n % 16 == 0.
+   */
+  qlinear(x: Float32Array, rows: number, L: { k: number; n: number; w: Int8Array; scale: Float32Array }, out: Float32Array): void {
+    this.own(x, out, L.scale);
+    if (L.w.buffer !== this.memory.buffer) throw new Error('simd: weights outside the arena');
+    if (L.k % 4 || L.n % 16 || L.k * 4 > this.xPairs.length || L.n > this.qOut.length) throw new Error('simd: qlinear sizes');
+    this.runQlinear(x.byteOffset, rows, L.k, L.w.byteOffset, L.n, L.scale.byteOffset, out.byteOffset, this.xPairs.byteOffset, this.qOut.byteOffset);
+  }
+
+  /** dst[j] = silu(src[j]) · src[n + j] for j < n (n % 4 == 0). */
+  siluMul(src: Float32Array, n: number, dst: Float32Array): void {
+    this.own(src, dst);
+    if (n % 4) throw new Error('simd: silu_mul needs n % 4 == 0');
+    this.runSilu(src.byteOffset, n, dst.byteOffset);
+  }
+
+  /** x · (1 + erf(x / √2)) / 2 for n floats (n % 4 == 0), in place. */
+  gelu(x: Float32Array, n: number): void {
+    this.own(x);
+    if (n % 4) throw new Error('simd: gelu needs n % 4 == 0');
+    this.runGelu(x.byteOffset, n);
   }
 }

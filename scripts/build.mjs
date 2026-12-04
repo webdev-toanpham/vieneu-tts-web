@@ -1,6 +1,7 @@
-// Builds dist/: index.js (the page side) and worker.js (the model), as ES modules that a
-// bundler (Vite, webpack…) or the browser itself can load; onnxruntime-web stays an import.
-// Plus sea-g2p's WebAssembly next to the worker. (`npm run build` then emits the types.)
+// Builds dist/: index.js (the page side), worker.js (the model), and prefill-worker.js and
+// codec-worker.js (the backbone's prefill and the audio codec, started by worker.js), as ES
+// modules that a bundler (Vite, webpack…) or the browser itself can load; onnxruntime-web
+// stays an import. Plus sea-g2p's WebAssembly next to the worker. (`npm run build` then emits the types.)
 import { copyFileSync, rmSync } from 'node:fs';
 import { rolldown } from 'rolldown';
 
@@ -11,17 +12,28 @@ rmSync(at('dist'), { recursive: true, force: true });
 
 const bundle = await rolldown({
   cwd: at('.'),
-  input: { index: at('src/index.ts'), worker: at('src/worker.ts') },
+  input: {
+    index: at('src/index.ts'),
+    worker: at('src/worker.ts'),
+    'prefill-worker': at('src/prefill-worker.ts'),
+    'codec-worker': at('src/codec-worker.ts'),
+  },
   external: [/^onnxruntime-web(\/|$)/],
   plugins: [
     {
-      // In the sources the worker is worker.ts (bundlers compile it); in dist, worker.js.
+      // In the sources the workers are .ts files (bundlers compile them); in dist, .js. The
+      // modules that start them are entries, at the root of dist/ like the workers.
       name: 'worker-url',
       transform(code, id) {
-        if (!id.endsWith('/src/tts.ts')) return null;
-        const from = "new URL('./worker.ts', import.meta.url)";
-        if (!code.includes(from)) throw new Error(`build: ${from} not found in tts.ts`);
-        return code.replace(from, "new URL('./worker.js', import.meta.url)");
+        const starts = { '/src/tts.ts': ['worker'], '/src/worker.ts': ['prefill-worker', 'codec-worker'] };
+        const file = Object.keys(starts).find((f) => id.endsWith(f));
+        if (!file) return null;
+        for (const name of starts[file]) {
+          const from = `new URL('./${name}.ts', import.meta.url)`;
+          if (!code.includes(from)) throw new Error(`build: ${from} not found in ${file}`);
+          code = code.replace(from, `new URL('./${name}.js', import.meta.url)`);
+        }
+        return code;
       },
     },
   ],

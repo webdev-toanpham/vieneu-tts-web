@@ -39,7 +39,11 @@ export interface SpeechStats {
   firstAudioMs: number;
   /** Audio frames generated, 12.5 a second of speech. */
   frames: number;
-  /** Preparing and reading each chunk's prompt (text, phonemes, the backbone's prefill). */
+  /**
+   * Preparing each chunk's prompt (text, phonemes) and waiting for the backbone's prefill to
+   * read it. In its own worker it reads the next chunk's prompt during this chunk: only what
+   * is left to wait for counts.
+   */
   prefillMs: number;
   /** The acoustic decoder, 16 runs a frame. */
   acousticMs: number;
@@ -47,6 +51,6 @@ export interface SpeechStats {
   logitsMs: number;
   /** The backbone's step, once a frame. */
   backboneMs: number;
-  /** The codec turning frames into audio. */
+  /** The codec turning frames into audio (in a worker of its own: at the same time as the rest). */
   codecMs: number;
 }
