@@ -7,6 +7,8 @@
 // fixtures/text.json holds the Python outputs the tests check against. Lengths and
 // indexes are in code points, as Python's are.
 
+import { joinAudio } from './wav';
+
 /** The sea-g2p calls the pipeline needs (the WebAssembly build, or a stand-in in tests). */
 export interface G2p {
   /** `Normalizer("vi").normalize(text, punc_norm)` */
@@ -435,4 +437,75 @@ export function pausePadSamples(prev: Float32Array, next: Float32Array, sr: numb
   if (leadPrev === prev.length) tail = prev.length;
   const [lead] = edgeSilence(next, sr);
   return Math.max(0, Math.floor(pauseS * sr) - tail - lead);
+}
+
+/**
+ * Joins chunks with their pauses as the audio comes, piece by piece: what joining whole
+ * chunks with pausePadSamples gives, sent on as soon as it is known. A chunk's pieces wait
+ * only until its first sound (its leading silence sets the pause before it).
+ */
+export class ChunkJoiner {
+  private prevTail: number | null = null;
+  private pause = 0;
+  private held: Float32Array[] = [];
+  private chunk: Float32Array[] = [];
+  private started = false;
+  private sent = 0;
+
+  constructor(
+    private readonly sr: number,
+    private readonly emit: (audio: Float32Array) => void,
+  ) {}
+
+  /** Samples sent so far. */
+  get length(): number {
+    return this.sent;
+  }
+
+  /** A chunk begins; `pauseS`: the pause wanted between the previous chunk and this one. */
+  startChunk(pauseS: number): void {
+    this.pause = pauseS;
+    this.held = [];
+    this.chunk = [];
+    this.started = false;
+  }
+
+  push(piece: Float32Array): void {
+    if (!piece.length) return;
+    this.chunk.push(piece);
+    if (this.started) this.send(piece);
+    else {
+      this.held.push(piece);
+      this.tryStart(false);
+    }
+  }
+
+  endChunk(): void {
+    this.tryStart(true);
+    if (!this.chunk.length) return; // no audio: as if the chunk were not there
+    const wav = joinAudio(this.chunk);
+    const [lead, tail] = edgeSilence(wav, this.sr);
+    this.prevTail = lead === wav.length ? wav.length : tail;
+    this.chunk = [];
+  }
+
+  private tryStart(final: boolean): void {
+    if (this.started || !this.held.length) return;
+    const head = joinAudio(this.held);
+    // A complete window with sound fixes the leading silence; else wait for more audio.
+    const [lead] = edgeSilence(head, this.sr);
+    if (lead === head.length && !final) return;
+    if (this.prevTail !== null) {
+      const pad = Math.max(0, Math.floor(this.pause * this.sr) - this.prevTail - lead);
+      if (pad > 0) this.send(new Float32Array(pad));
+    }
+    this.send(head);
+    this.held = [];
+    this.started = true;
+  }
+
+  private send(audio: Float32Array): void {
+    this.sent += audio.length;
+    this.emit(audio);
+  }
 }

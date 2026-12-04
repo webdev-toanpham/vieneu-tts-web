@@ -16,20 +16,30 @@ import config from './assets/config.json';
 import tokenizerJson from './assets/tokenizer.json';
 import voicesJson from './assets/voices.json';
 import { MODEL_FILES, type ModelFile, type ModelFileName } from './files';
-import type { Request, Response, WorkerConfig } from './protocol';
-import { GAP_SILENCE, maxExpectedFrames, normalizeToChunks, pausePadSamples, phonemize, type G2p } from './text';
+import type { Request, Response, SpeechStats, WorkerConfig } from './protocol';
+import { ChunkJoiner, GAP_SILENCE, maxExpectedFrames, normalizeToChunks, phonemize, type G2p } from './text';
 import { PhonemeTokenizer } from './tokenizer';
-import { Embedder, RepetitionWindow, SAMPLING, headsFromNpz, matvec, readNpz, sample, speakerAnchor, type Heads, type VoicePreset } from './model';
+import { Embedder, RepetitionWindow, SAMPLING, headsFromNpz, readNpz, sample, speakerAnchor, type Heads, type VoicePreset } from './model';
+import { CodecStream, type CodecSpec } from './codec';
+import { mergeBackbone } from './onnx';
+import { SimdArena } from './simd';
+import { capSharedMemory } from './wasm-memory';
 
 declare const self: DedicatedWorkerGlobalScope;
+
+// Before ONNX Runtime makes its memory: 1 GB at most rather than 4 (iOS, see wasm-memory.ts).
+capSharedMemory();
 
 const post = (msg: Response, transfer: Transferable[] = []) => self.postMessage(msg, transfer);
 
 const SAMPLE_RATE = 48000;
 /** The server's cap on frames per chunk (24 s). */
 const MAX_FRAMES = 300;
-/** Frames decoded by the codec at once (the server streams up to 25). */
-const CODEC_GROUP = 25;
+/**
+ * Frames decoded by the codec at once (0.8 s of audio). The server streams up to 25; the
+ * audio is the same, and each call's working memory grows with it (~60 MB more at 25).
+ */
+const CODEC_GROUP = 10;
 
 const presets = voicesJson.presets as Record<string, VoicePreset>;
 const tokenizer = new PhonemeTokenizer(tokenizerJson);
@@ -86,6 +96,9 @@ async function download(file: ModelFile, cache: Cache | null, progress: Progress
   }
   const res = await fetch(file.url);
   if (!res.ok || !res.body) throw new Error(`HTTP ${res.status} khi tải ${file.url.split('/').pop()}`);
+  // The cache writes its copy as the bytes come in, rather than from a second copy in memory
+  // (a broken download fails the write; a wrong size is caught on the next load).
+  void cache?.put(file.url, res.clone()).catch(() => undefined);
   let out = new Uint8Array(file.size);
   let at = 0;
   const reader = res.body.getReader();
@@ -103,41 +116,33 @@ async function download(file: ModelFile, cache: Cache | null, progress: Progress
   }
   const buf = at === out.length ? out.buffer : out.buffer.slice(0, at);
   if (at !== file.size) throw new Error(`Tải ${file.url.split('/').pop()} không trọn vẹn (${at}/${file.size} byte)`);
-  // The Blob takes a copy; ONNX Runtime may take over `buf`.
-  void cache?.put(file.url, new Response(new Blob([buf]))).catch(() => undefined);
   return buf;
 }
 
 // ── The model ─────────────────────────────────────────────────────────────────────────
 
-interface CodecSpec {
-  transformer_offsets: Array<{ input_name: string; output_name: string; shape: number[] }>;
-  attention_caches: Array<{
-    offset_input_name: string;
-    offset_output_name: string;
-    offset_shape: number[];
-    cached_keys_input_name: string;
-    cached_keys_output_name: string;
-    cached_values_input_name: string;
-    cached_values_output_name: string;
-    cache_shape: number[];
-    cached_positions_input_name: string;
-    cached_positions_output_name: string;
-    positions_shape: number[];
-  }>;
-}
-
 interface Model {
   g2p: G2p;
   heads: Heads;
-  prefill: ort.InferenceSession;
-  decode: ort.InferenceSession;
+  /** Where the heads are, and their matvec. */
+  arena: SimdArena;
+  /** Prefill and decode in one (onnx.ts): an empty past runs the prefill. */
+  backbone: ort.InferenceSession;
   acoustic: ort.InferenceSession;
   codec: ort.InferenceSession;
   codecSpec: CodecSpec;
 }
 
 let model: Promise<Model> | null = null;
+
+/** The heads, copied into WebAssembly memory for SIMD matvec (the npz buffer can go). */
+function loadHeads(npz: ArrayBuffer): { heads: Heads; arena: SimdArena } {
+  const arrays = readNpz(npz);
+  // + 4 floats each: arrays start on 16 bytes
+  const floats = [...arrays.values()].reduce((n, a) => n + a.data.length + 4, 0);
+  const arena = new SimdArena(floats, config.hidden_size, Math.max(config.audio_vocab_size, config.text_vocab_size));
+  return { heads: headsFromNpz(arrays, (n) => arena.alloc(n)), arena };
+}
 
 function loadModel(): Promise<Model> {
   model ??= (async () => {
@@ -151,8 +156,8 @@ function loadModel(): Promise<Model> {
       enableMemPattern: false,
       extra: { session: { disable_prepacking: '1' } },
     };
-    const session = (bytes: ArrayBuffer, externalData?: ort.ExternalDataFileDescription[]) =>
-      ort.InferenceSession.create(new Uint8Array(bytes), { ...lean, ...(externalData ? { externalData } : {}) });
+    const session = (bytes: ArrayBuffer | Uint8Array, externalData?: ort.ExternalDataFileDescription[]) =>
+      ort.InferenceSession.create(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes), { ...lean, ...(externalData ? { externalData } : {}) });
 
     await initG2p(); // sea_g2p_bg.wasm next to sea_g2p.js (in dist: next to worker.js)
     const sea = new SeaG2p(new Uint8Array(await get('dictionary')));
@@ -161,22 +166,27 @@ function loadModel(): Promise<Model> {
       run: (text, punc) => sea.run(text, punc),
       puncNorm: (text) => puncNorm(text),
     };
-    const heads = headsFromNpz(readNpz(await get('heads')));
+    const { heads, arena } = loadHeads(await get('heads'));
 
-    // The prefill and decode graphs share the backbone's weights (each session keeps a copy).
-    const backbone = [{ path: 'vieneu_backbone_shared.data', data: new Uint8Array(await get('backbone')) }];
-    const prefill = await session(await get('prefill'), backbone);
-    const decode = await session(await get('decode'), backbone);
+    // The prefill and decode graphs read the same weights: one session holds both (onnx.ts),
+    // so the weights are loaded once.
+    const graph = mergeBackbone(new Uint8Array(await get('prefill')), new Uint8Array(await get('decode')));
+    const backbone = await session(graph, [
+      { path: 'vieneu_backbone_shared.data', data: new Uint8Array(await get('backbone')) },
+    ]);
     const acoustic = await session(await get('acoustic'));
     const codecSpec = (JSON.parse(new TextDecoder().decode(await get('codecMeta'))) as { streaming_decode: CodecSpec })
       .streaming_decode;
     const codecData = [{ path: 'moss_audio_tokenizer_decode_shared.data', data: new Uint8Array(await get('codecData')) }];
     const codec = await session(await get('codec'), codecData);
     post({ type: 'ready' });
-    return { g2p, heads, prefill, decode, acoustic, codec, codecSpec };
+    return { g2p, heads, arena, backbone, acoustic, codec, codecSpec };
   })().catch((err: unknown) => {
     model = null; // tried again next time (e.g. back online)
-    post({ type: 'load-error', message: err instanceof Error ? err.message : String(err) });
+    const message = err instanceof Error ? err.message : String(err);
+    // ONNX Runtime could not get its memory: say what helps.
+    const hint = /out of memory/i.test(message) ? 'Không đủ bộ nhớ để khởi động model (đóng bớt tab, hoặc đóng hẳn trình duyệt rồi mở lại). ' : '';
+    post({ type: 'load-error', message: hint + message });
     throw err;
   });
   return model;
@@ -206,69 +216,51 @@ const HEADS_LOC = config.local_num_attention_heads;
 
 const f32 = (data: Float32Array, dims: number[]) => new ort.Tensor('float32', data, dims);
 const i64 = (values: number[], dims: number[]) => new ort.Tensor('int64', BigInt64Array.from(values, BigInt), dims);
-const i32 = (data: Int32Array, dims: number[]) => new ort.Tensor('int32', data, dims);
-const size = (dims: number[]) => dims.reduce((a, b) => a * b, 1);
 
-/** The MOSS codec's streaming decoder: same audio as decoding all frames at once, bounded memory. */
-class CodecStream {
-  private readonly state: Record<string, ort.Tensor> = {};
+/** Where a sentence's time goes: a stopwatch adding each lap to one of SpeechStats' totals. */
+class Laps {
+  readonly stats: SpeechStats = { ms: 0, firstAudioMs: 0, frames: 0, prefillMs: 0, acousticMs: 0, logitsMs: 0, backboneMs: 0, codecMs: 0 };
+  private readonly start = performance.now();
+  private last = this.start;
 
-  constructor(
-    private readonly session: ort.InferenceSession,
-    private readonly spec: CodecSpec,
-  ) {
-    for (const o of spec.transformer_offsets) this.state[o.input_name] = i32(new Int32Array(size(o.shape)), o.shape);
-    for (const a of spec.attention_caches) {
-      this.state[a.offset_input_name] = i32(new Int32Array(size(a.offset_shape)), a.offset_shape);
-      this.state[a.cached_keys_input_name] = f32(new Float32Array(size(a.cache_shape)), a.cache_shape);
-      this.state[a.cached_values_input_name] = f32(new Float32Array(size(a.cache_shape)), a.cache_shape);
-      // -1 marks an empty slot
-      this.state[a.cached_positions_input_name] = i32(new Int32Array(size(a.positions_shape)).fill(-1), a.positions_shape);
-    }
+  lap(key: 'prefillMs' | 'acousticMs' | 'logitsMs' | 'backboneMs' | 'codecMs'): void {
+    const now = performance.now();
+    this.stats[key] += now - this.last;
+    this.last = now;
   }
 
-  /** Mono 48 kHz audio of `frames` (K × 16 codes). */
-  async decode(frames: number[][]): Promise<Float32Array> {
-    const K = frames.length;
-    const out = await this.session.run({
-      audio_codes: i32(Int32Array.from(frames.flat()), [1, K, NVQ]),
-      audio_code_lengths: i32(Int32Array.from([K]), [1]),
-      ...this.state,
-    });
-    for (const o of this.spec.transformer_offsets) this.state[o.input_name] = out[o.output_name];
-    for (const a of this.spec.attention_caches) {
-      this.state[a.offset_input_name] = out[a.offset_output_name];
-      this.state[a.cached_keys_input_name] = out[a.cached_keys_output_name];
-      this.state[a.cached_values_input_name] = out[a.cached_values_output_name];
-      this.state[a.cached_positions_input_name] = out[a.cached_positions_output_name];
-    }
-    const audio = out.audio.data as Float32Array;
-    const M = out.audio.dims[2];
-    const len = Number(out.audio_lengths.data[0]);
-    const mono = new Float32Array(len);
-    for (let i = 0; i < len; i++) mono[i] = (audio[i] + audio[M + i]) / 2;
-    return mono;
+  audio(): void {
+    this.stats.firstAudioMs ||= performance.now() - this.start;
+  }
+
+  done(): SpeechStats {
+    this.stats.ms = performance.now() - this.start;
+    return this.stats;
   }
 }
 
-const join = (parts: Float32Array[]) => {
-  const out = new Float32Array(parts.reduce((n, p) => n + p.length, 0));
-  let at = 0;
-  for (const p of parts) {
-    out.set(p, at);
-    at += p.length;
-  }
-  return out;
-};
-
-/** Audio of one chunk's phonemes, at most `maxFrames` frames (12.5 a second). */
-async function generate(m: Model, voice: ReturnType<typeof voiceFor>, ids: number[], maxFrames: number, check: () => void): Promise<Float32Array> {
+/** Audio of one chunk's phonemes, at most `maxFrames` frames (12.5 a second), handed to `onAudio` as it is decoded. */
+async function generate(
+  m: Model,
+  voice: ReturnType<typeof voiceFor>,
+  ids: number[],
+  maxFrames: number,
+  check: () => void,
+  laps: Laps,
+  onAudio: (audio: Float32Array) => void,
+): Promise<void> {
   const { embedder } = voice;
   const prompt = embedder.prompt(ids, voice.codes);
   const T = prompt.length;
-  const pre = await m.prefill.run({ inputs_embeds: f32(prompt.data, [1, T, H]) });
-  let h = (pre[m.prefill.outputNames[0]].data as Float32Array).slice((T - 1) * H, T * H);
-  let past = m.prefill.outputNames.slice(1).map((n) => pre[n]);
+  // Empty past: the backbone runs its prefill graph over the whole prompt.
+  const noPast = f32(new Float32Array(0), [1, config.num_key_value_heads, 0, config.head_dim]);
+  const preFeed: Record<string, ort.Tensor> = { inputs_embeds: f32(prompt.data, [1, T, H]), position_ids: i64([0], [1, 1]) };
+  for (let i = 0; i < L; i++) preFeed[`past_k_${i}`] = preFeed[`past_v_${i}`] = noPast;
+  const outNames = m.backbone.outputNames;
+  const pre = await m.backbone.run(preFeed);
+  let h = (pre[outNames[0]].data as Float32Array).slice((T - 1) * H, T * H);
+  let past = outNames.slice(1).map((n) => pre[n]);
+  laps.lap('prefillMs');
 
   const hist = Array.from({ length: NVQ }, () => new RepetitionWindow(SAMPLING.repetitionWindow));
   const logits = new Float32Array(VA);
@@ -287,12 +279,17 @@ async function generate(m: Model, voice: ReturnType<typeof voiceFor>, ids: numbe
   const emptyFeed: Record<string, ort.Tensor> = {};
   for (let i = 0; i < L_LOC; i++) emptyFeed[`past_k_${i}`] = emptyFeed[`past_v_${i}`] = emptyPast;
 
-  const codec = new CodecStream(m.codec, m.codecSpec);
-  const audio: Float32Array[] = [];
-  let pending: number[][] = [];
   const tok = new Float32Array(2 * H);
   const slot = new Float32Array(H);
   const acNames = m.acoustic.outputNames;
+  const codec = new CodecStream(ort, m.codec, m.codecSpec);
+  let pending: number[][] = [];
+  const decodePending = async () => {
+    const audio = await codec.decode(Int32Array.from(pending.flat()));
+    pending = [];
+    laps.lap('codecMs');
+    onAudio(audio);
+  };
 
   for (let f = 0; f < maxFrames; f++) {
     check();
@@ -301,12 +298,14 @@ async function generate(m: Model, voice: ReturnType<typeof voiceFor>, ids: numbe
     tok.set(h, 0);
     tok.set(startEmb, H);
     let o = await m.acoustic.run({ token_emb: f32(tok, [1, 2, H]), position_ids: i64([0, 1], [1, 2]), ...emptyFeed });
+    laps.lap('acousticMs');
     let hid = o[acNames[0]].data as Float32Array;
     const slot0 = hid.slice(0, H);
     const codes: number[] = new Array(NVQ);
-    matvec(m.heads.audioEmb, 0, VA, H, hid, H, logits);
+    m.arena.matvec(m.heads.audioEmb, 0, VA, H, hid, H, logits);
     codes[0] = sample(logits, hist[0], SAMPLING);
     hist[0].add(codes[0]);
+    laps.lap('logitsMs');
     for (let ch = 1; ch < NVQ; ch++) {
       const e = (ch - 1) * VA + codes[ch - 1];
       o = await m.acoustic.run({
@@ -314,17 +313,21 @@ async function generate(m: Model, voice: ReturnType<typeof voiceFor>, ids: numbe
         position_ids: i64([ch + 1], [1, 1]),
         ...pastFeed(o, acNames),
       });
+      laps.lap('acousticMs');
       hid = o[acNames[0]].data as Float32Array;
-      matvec(m.heads.audioEmb, ch * VA * H, VA, H, hid, 0, logits);
+      m.arena.matvec(m.heads.audioEmb, ch * VA * H, VA, H, hid, 0, logits);
       codes[ch] = sample(logits, hist[ch], SAMPLING);
       hist[ch].add(codes[ch]);
+      laps.lap('logitsMs');
     }
     // End of speech: the frame's text slot predicts <speech end>.
-    matvec(m.heads.textEmb, 0, config.text_vocab_size, H, slot0, 0, textLogits);
+    m.arena.matvec(m.heads.textEmb, 0, config.text_vocab_size, H, slot0, 0, textLogits);
     let best = 0;
     for (let v = 1; v < textLogits.length; v++) if (textLogits[v] > textLogits[best]) best = v;
     const eos = best === config.speech_generation_end_token_id;
     pending.push(codes);
+    laps.stats.frames++;
+    laps.lap('logitsMs');
 
     if (!eos) {
       embedder.row(sgs, codes, slot, 0);
@@ -333,41 +336,35 @@ async function generate(m: Model, voice: ReturnType<typeof voiceFor>, ids: numbe
         feed[`past_k_${i}`] = past[i];
         feed[`past_v_${i}`] = past[L + i];
       }
-      const d = await m.decode.run(feed);
-      h = (d[m.decode.outputNames[0]].data as Float32Array).slice(0, H);
-      past = m.decode.outputNames.slice(1).map((n) => d[n]);
+      const d = await m.backbone.run(feed);
+      h = (d[outNames[0]].data as Float32Array).slice(0, H);
+      past = outNames.slice(1).map((n) => d[n]);
+      laps.lap('backboneMs');
     }
-    if (pending.length >= CODEC_GROUP || eos) {
-      audio.push(await codec.decode(pending));
-      pending = [];
-    }
+    if (pending.length >= CODEC_GROUP || eos) await decodePending();
     if (eos) break;
   }
-  if (pending.length) audio.push(await codec.decode(pending));
-  return join(audio);
+  if (pending.length) await decodePending();
 }
 
-/** A sentence, like the server's /v1/audio/speech: chunks joined by their pauses. */
-async function speak(m: Model, text: string, voiceName: string, check: () => void): Promise<Float32Array> {
+/**
+ * A sentence, like the server's /v1/audio/speech: chunks joined by their pauses, handed to
+ * `emit` piece by piece (~0.8 s each) as they are generated.
+ */
+async function speak(m: Model, text: string, voiceName: string, check: () => void, laps: Laps, emit: (audio: Float32Array) => void): Promise<void> {
   const voice = voiceFor(m, voiceName);
   const [chunks, gaps] = normalizeToChunks(text, m.g2p);
-  const parts: Float32Array[] = [];
-  let prev: Float32Array | null = null;
+  const joiner = new ChunkJoiner(SAMPLE_RATE, emit);
   for (const [i, chunk] of chunks.entries()) {
     const phonemes = phonemize(chunk, m.g2p);
     const ids = tokenizer.encode(phonemes);
     if (!ids.length) continue;
-    const wav = await generate(m, voice, ids, Math.min(MAX_FRAMES, maxExpectedFrames(phonemes)), check);
-    if (!wav.length) continue;
-    if (prev) {
-      const pad = pausePadSamples(prev, wav, SAMPLE_RATE, GAP_SILENCE[gaps[i - 1] ?? 'sentence']);
-      if (pad > 0) parts.push(new Float32Array(pad));
-    }
-    parts.push(wav);
-    prev = wav;
+    joiner.startChunk(GAP_SILENCE[gaps[i - 1] ?? 'sentence']);
+    await generate(m, voice, ids, Math.min(MAX_FRAMES, maxExpectedFrames(phonemes)), check, laps, (audio) => joiner.push(audio));
+    joiner.endChunk();
   }
   // Nothing to say (punctuation only): a moment of silence, so reading moves on.
-  return parts.length ? join(parts) : new Float32Array(SAMPLE_RATE / 5);
+  if (!joiner.length) emit(new Float32Array(SAMPLE_RATE / 5));
 }
 
 // ── Requests: one sentence at a time, in order ────────────────────────────────────────
@@ -402,8 +399,13 @@ async function drain(): Promise<void> {
     try {
       const m = await loadModel();
       check();
-      const audio = await speak(m, req.text, req.voice, check);
-      post({ type: 'done', id: req.id, audio, sampleRate: SAMPLE_RATE }, [audio.buffer]);
+      const laps = new Laps();
+      // Pieces are copied, not transferred: the joiner still reads them.
+      await speak(m, req.text, req.voice, check, laps, (audio) => {
+        laps.audio();
+        post({ type: 'audio', id: req.id, audio });
+      });
+      post({ type: 'done', id: req.id, sampleRate: SAMPLE_RATE, stats: laps.done() });
     } catch (err) {
       if (!(err instanceof Cancelled)) post({ type: 'error', id: req.id, message: err instanceof Error ? err.message : String(err) });
     }

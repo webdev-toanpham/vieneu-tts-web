@@ -107,11 +107,17 @@ export interface Heads {
   lnEps: number;
 }
 
-export function headsFromNpz(arrays: Map<string, NpyArray>): Heads {
+/**
+ * The heads, each array copied into one from `alloc` (e.g. a SimdArena's), so the npz
+ * buffer can be let go.
+ */
+export function headsFromNpz(arrays: Map<string, NpyArray>, alloc: (length: number) => Float32Array = (n) => new Float32Array(n)): Heads {
   const get = (name: string) => {
     const a = arrays.get(name);
     if (!a) throw new Error(`heads: ${name} missing`);
-    return a.data;
+    const copy = alloc(a.data.length);
+    copy.set(a.data);
+    return copy;
   };
   return {
     textEmb: get('text_emb'),

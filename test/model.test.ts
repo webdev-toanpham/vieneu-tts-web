@@ -83,6 +83,7 @@ describe('voices', () => {
 const headsPath = testData('VIENEU_HEADS', 'vieneu_v3_heads.npz');
 
 describe.skipIf(!headsPath)('heads and prompt, against the Python', () => {
+  if (!headsPath) return; // vitest still runs the body of a skipped describe
   const file = fs.readFileSync(headsPath!);
   const arrays = readNpz(file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength) as ArrayBuffer);
   const heads = headsFromNpz(arrays);

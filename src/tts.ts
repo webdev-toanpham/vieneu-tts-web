@@ -1,8 +1,9 @@
 // The page side: starts the worker, hands it sentences, and passes on download progress.
 
 import { CACHE_NAME, type ModelFileName } from './files';
-import type { OrtWasmPaths, Request, Response } from './protocol';
+import type { OrtWasmPaths, Request, Response, SpeechStats } from './protocol';
 import { DEFAULT_VOICE } from './voices';
+import { joinAudio } from './wav';
 
 export interface VieneuOptions {
   /**
@@ -11,7 +12,11 @@ export interface VieneuOptions {
    * bundler resolves it. Set it when that fails (e.g. Vite's dev server; see the README).
    */
   ortWasmPaths?: OrtWasmPaths;
-  /** Threads for ONNX Runtime. Default: up to 4 (1 when the page is not cross-origin isolated). */
+  /**
+   * Threads for ONNX Runtime. Default: up to 4 on a computer, 2 on a phone or tablet (an
+   * iPhone has two fast cores: 3 or 4 threads were slower than 2); 1 when the page is not
+   * cross-origin isolated.
+   */
   threads?: number;
   /** Other URLs for the model files (copies of the same files, e.g. on your own server). */
   files?: Partial<Record<ModelFileName, string>>;
@@ -26,6 +31,12 @@ export interface SynthesizeOptions {
   voice?: string;
   /** Cancels the sentence: the promise rejects with an AbortError, the model stops at the next frame. */
   signal?: AbortSignal;
+  /**
+   * Each piece of the speech as soon as it is generated (about 0.8 s at a time, in order),
+   * before the promise resolves: play it while the rest is generated. The pieces, joined,
+   * are the `audio` the promise resolves with.
+   */
+  onAudio?: (audio: Float32Array) => void;
 }
 
 export interface Speech {
@@ -33,9 +44,15 @@ export interface Speech {
   audio: Float32Array;
   /** 48000. */
   sampleRate: number;
+  /** Where the time went. */
+  stats: SpeechStats;
 }
 
 const abortError = () => new DOMException('The operation was aborted.', 'AbortError');
+
+/** 2 on a phone or tablet (touch as the main pointer), else left to the worker (up to 4). */
+const defaultThreads = (): number | undefined =>
+  typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches ? 2 : undefined;
 
 /**
  * VieNeu-TTS in a Web Worker. One instance holds one copy of the model (~560 MB of memory
@@ -44,7 +61,10 @@ const abortError = () => new DOMException('The operation was aborted.', 'AbortEr
 export class VieneuTTS {
   private worker: Worker | null = null;
   private nextId = 1;
-  private readonly pending = new Map<number, { resolve: (s: Speech) => void; reject: (err: Error) => void }>();
+  private readonly pending = new Map<
+    number,
+    { resolve: (s: Speech) => void; reject: (err: Error) => void; pieces: Float32Array[]; onAudio?: (audio: Float32Array) => void }
+  >();
   private ready: Promise<void> | null = null;
   private settle: { resolve: () => void; reject: (err: Error) => void } | null = null;
 
@@ -63,7 +83,7 @@ export class VieneuTTS {
   }
 
   /** Speech for `text`, read like VieNeu-TTS's server reads it (numbers, dates, pauses…). */
-  synthesize(text: string, { voice = DEFAULT_VOICE, signal }: SynthesizeOptions = {}): Promise<Speech> {
+  synthesize(text: string, { voice = DEFAULT_VOICE, signal, onAudio }: SynthesizeOptions = {}): Promise<Speech> {
     if (signal?.aborted) return Promise.reject(abortError());
     let worker: Worker;
     try {
@@ -74,7 +94,7 @@ export class VieneuTTS {
     void this.load().catch(() => undefined); // its failure is this sentence's error too
     const id = this.nextId++;
     return new Promise<Speech>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      this.pending.set(id, { resolve, reject, pieces: [], onAudio });
       signal?.addEventListener(
         'abort',
         () => {
@@ -106,7 +126,7 @@ export class VieneuTTS {
       e.preventDefault();
       this.reset(new Error(e.message || 'VieNeu worker failed'));
     };
-    const { ortWasmPaths, threads, files, cacheName = CACHE_NAME } = this.options;
+    const { ortWasmPaths, threads = defaultThreads(), files, cacheName = CACHE_NAME } = this.options;
     this.post(worker, { type: 'init', config: { ortWasmPaths, threads, files, cacheName } });
     this.worker = worker;
     return worker;
@@ -128,8 +148,17 @@ export class VieneuTTS {
     }
     const job = this.pending.get(msg.id);
     if (!job) return; // cancelled meanwhile
+    if (msg.type === 'audio') {
+      job.pieces.push(msg.audio);
+      try {
+        job.onAudio?.(msg.audio);
+      } catch (err) {
+        reportError(err); // the page's callback failed: the sentence goes on
+      }
+      return;
+    }
     this.pending.delete(msg.id);
-    if (msg.type === 'done') job.resolve({ audio: msg.audio, sampleRate: msg.sampleRate });
+    if (msg.type === 'done') job.resolve({ audio: joinAudio(job.pieces), sampleRate: msg.sampleRate, stats: msg.stats });
     else job.reject(new Error(msg.message));
   }
 
