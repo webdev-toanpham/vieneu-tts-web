@@ -26,7 +26,7 @@ Tested in Chrome on macOS. Other desktop browsers with WebAssembly threads shoul
 Not on npm yet: install it from GitHub, at a release tag. npm builds `dist/` while installing.
 
 ```bash
-npm install github:webdev-toanpham/vieneu-tts-web#v0.1.0 onnxruntime-web
+npm install github:webdev-toanpham/vieneu-tts-web#v0.2.0 onnxruntime-web
 ```
 
 ## Usage
