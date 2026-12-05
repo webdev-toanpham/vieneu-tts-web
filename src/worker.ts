@@ -17,7 +17,7 @@ import tokenizerJson from './assets/tokenizer.json';
 import voicesJson from './assets/voices.json';
 import { MODEL_FILES, type ModelFile, type ModelFileName } from './files';
 import type { Request, Response, SpeechStats, WorkerConfig } from './protocol';
-import { ChunkJoiner, GAP_SILENCE, maxExpectedFrames, normalizeToChunks, phonemize, type G2p } from './text';
+import { ChunkJoiner, GAP_SILENCE, maxExpectedFrames, normalizeToChunks, phonemize, syllableCount, type G2p } from './text';
 import { PhonemeTokenizer } from './tokenizer';
 import { Embedder, RepetitionWindow, SAMPLING, headsFromNpz, readNpz, sample, speakerAnchor, type Heads, type VoicePreset } from './model';
 import { AcousticDecoder } from './acoustic';
@@ -32,6 +32,10 @@ declare const self: DedicatedWorkerGlobalScope;
 const post = (msg: Response, transfer: Transferable[] = []) => self.postMessage(msg, transfer);
 
 const SAMPLE_RATE = 48000;
+/** Audio frames a second. */
+const FRAME_RATE = 12.5;
+/** About the slowest the voices speak (syllables a second), for an estimate of a sentence's length. */
+const SYLLABLES_PER_SECOND = 4;
 /** The server's cap on frames per chunk (24 s). */
 const MAX_FRAMES = 300;
 /**
@@ -267,7 +271,7 @@ const VA = config.audio_vocab_size;
 
 /** Where a sentence's time goes: a stopwatch adding each lap to one of SpeechStats' totals. */
 class Laps {
-  readonly stats: SpeechStats = { ms: 0, firstAudioMs: 0, frames: 0, prefillMs: 0, acousticMs: 0, logitsMs: 0, backboneMs: 0, codecMs: 0 };
+  readonly stats: SpeechStats = { ms: 0, firstAudioMs: 0, frames: 0, maxFrames: 0, prefillMs: 0, acousticMs: 0, logitsMs: 0, backboneMs: 0, codecMs: 0 };
   private readonly start = performance.now();
   private last = this.start;
 
@@ -444,28 +448,45 @@ async function generate(
 
 /**
  * A sentence, like the server's /v1/audio/speech: chunks joined by their pauses, handed to
- * `emit` piece by piece (~0.8 s each) as they are generated.
+ * `emit` piece by piece (~0.8 s each) as they are generated. `estimate` gets its likely and
+ * longest length first, in seconds.
  */
-async function speak(m: Model, text: string, voiceName: string, check: () => void, laps: Laps, emit: (audio: Float32Array) => void): Promise<void> {
+async function speak(
+  m: Model,
+  text: string,
+  voiceName: string,
+  check: () => void,
+  laps: Laps,
+  emit: (audio: Float32Array) => void,
+  estimate: (seconds: number, maxSeconds: number) => void,
+): Promise<void> {
   const voice = voiceFor(m, voiceName);
   const [chunks, gaps] = normalizeToChunks(text, m.g2p);
   const joiner = new ChunkJoiner(SAMPLE_RATE, emit);
   const queue = new AudioQueue();
+  // The chunks with something to say, phonemized up front (a few ms each): the sentence's
+  // length is known within bounds before its first audio (a player buffers by it).
+  const parts = chunks.flatMap((chunk, i) => {
+    const phonemes = phonemize(chunk, m.g2p);
+    const ids = tokenizer.encode(phonemes);
+    const maxFrames = Math.min(MAX_FRAMES, maxExpectedFrames(phonemes));
+    return ids.length ? [{ ids, pause: GAP_SILENCE[gaps[i - 1] ?? 'sentence'], maxFrames, syllables: syllableCount(phonemes) }] : [];
+  });
+  laps.stats.maxFrames = parts.reduce((n, p) => n + p.maxFrames, 0);
+  const pauses = parts.reduce((s, p, i) => s + (i ? p.pause : 0), 0);
+  estimate(
+    pauses + parts.reduce((s, p) => s + Math.min(p.maxFrames / FRAME_RATE, p.syllables / SYLLABLES_PER_SECOND), 0),
+    pauses + laps.stats.maxFrames / FRAME_RATE,
+  );
   let at = 0;
-  /** The next chunk with something to say: its prompt, given to the prefill. */
+  /** The next chunk's prompt, given to the prefill. */
   const nextPrompt = (): Prompt | null => {
-    for (; at < chunks.length; at++) {
-      const phonemes = phonemize(chunks[at], m.g2p);
-      const ids = tokenizer.encode(phonemes);
-      if (!ids.length) continue;
-      const pause = GAP_SILENCE[gaps[at - 1] ?? 'sentence'];
-      at++;
-      const prompt = voice.embedder.prompt(ids, voice.codes);
-      const prefilled = m.prefill.run(prompt.data, prompt.length);
-      prefilled.catch(() => undefined); // seen in turn (or not at all, if cancelled before)
-      return { prefilled, pause, maxFrames: Math.min(MAX_FRAMES, maxExpectedFrames(phonemes)) };
-    }
-    return null;
+    const part = parts[at++];
+    if (!part) return null;
+    const prompt = voice.embedder.prompt(part.ids, voice.codes);
+    const prefilled = m.prefill.run(prompt.data, prompt.length);
+    prefilled.catch(() => undefined); // seen in turn (or not at all, if cancelled before)
+    return { prefilled, pause: part.pause, maxFrames: part.maxFrames };
   };
   let next = nextPrompt();
   while (next) {
@@ -518,10 +539,18 @@ async function drain(): Promise<void> {
       check();
       const laps = new Laps();
       // Pieces are copied, not transferred: the joiner still reads them.
-      await speak(m, req.text, req.voice, check, laps, (audio) => {
-        laps.audio();
-        post({ type: 'audio', id: req.id, audio });
-      });
+      await speak(
+        m,
+        req.text,
+        req.voice,
+        check,
+        laps,
+        (audio) => {
+          laps.audio();
+          post({ type: 'audio', id: req.id, audio });
+        },
+        (seconds, maxSeconds) => post({ type: 'estimate', id: req.id, seconds, maxSeconds }),
+      );
       post({ type: 'done', id: req.id, sampleRate: SAMPLE_RATE, stats: laps.done() });
     } catch (err) {
       if (!(err instanceof Cancelled)) post({ type: 'error', id: req.id, message: err instanceof Error ? err.message : String(err) });

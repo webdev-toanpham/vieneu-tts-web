@@ -39,6 +39,18 @@ export interface SynthesizeOptions {
    * are the `audio` the promise resolves with.
    */
   onAudio?: (audio: Float32Array) => void;
+  /**
+   * Before the first piece of audio, the speech's length in seconds: `seconds` likely (by its
+   * syllables, a little more than most voices take), `maxSeconds` at most (its chunks' frame
+   * caps). StreamPlayer buffers by it.
+   */
+  onEstimate?: (estimate: SpeechEstimate) => void;
+}
+
+/** A sentence's length before it is generated, in seconds (SynthesizeOptions.onEstimate). */
+export interface SpeechEstimate {
+  seconds: number;
+  maxSeconds: number;
 }
 
 export interface Speech {
@@ -65,7 +77,13 @@ export class VieneuTTS {
   private nextId = 1;
   private readonly pending = new Map<
     number,
-    { resolve: (s: Speech) => void; reject: (err: Error) => void; pieces: Float32Array[]; onAudio?: (audio: Float32Array) => void }
+    {
+      resolve: (s: Speech) => void;
+      reject: (err: Error) => void;
+      pieces: Float32Array[];
+      onAudio?: (audio: Float32Array) => void;
+      onEstimate?: (estimate: SpeechEstimate) => void;
+    }
   >();
   private ready: Promise<void> | null = null;
   private settle: { resolve: () => void; reject: (err: Error) => void } | null = null;
@@ -85,7 +103,7 @@ export class VieneuTTS {
   }
 
   /** Speech for `text`, read like VieNeu-TTS's server reads it (numbers, dates, pauses…). */
-  synthesize(text: string, { voice = DEFAULT_VOICE, signal, onAudio }: SynthesizeOptions = {}): Promise<Speech> {
+  synthesize(text: string, { voice = DEFAULT_VOICE, signal, onAudio, onEstimate }: SynthesizeOptions = {}): Promise<Speech> {
     if (signal?.aborted) return Promise.reject(abortError());
     let worker: Worker;
     try {
@@ -96,7 +114,7 @@ export class VieneuTTS {
     void this.load().catch(() => undefined); // its failure is this sentence's error too
     const id = this.nextId++;
     return new Promise<Speech>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, pieces: [], onAudio });
+      this.pending.set(id, { resolve, reject, pieces: [], onAudio, onEstimate });
       signal?.addEventListener(
         'abort',
         () => {
@@ -150,6 +168,14 @@ export class VieneuTTS {
     }
     const job = this.pending.get(msg.id);
     if (!job) return; // cancelled meanwhile
+    if (msg.type === 'estimate') {
+      try {
+        job.onEstimate?.({ seconds: msg.seconds, maxSeconds: msg.maxSeconds });
+      } catch (err) {
+        reportError(err);
+      }
+      return;
+    }
     if (msg.type === 'audio') {
       job.pieces.push(msg.audio);
       try {

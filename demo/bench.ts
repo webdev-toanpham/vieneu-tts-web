@@ -132,6 +132,8 @@ async function bench(config: Config): Promise<Result> {
       rtf: +(stats.ms / 1000 / seconds).toFixed(2),
       firstAudioMs: Math.round(stats.firstAudioMs),
       prefillMs: Math.round(stats.prefillMs),
+      frames: stats.frames,
+      maxFrames: stats.maxFrames,
       frameMs: { acoustic: perFrame('acousticMs'), logits: perFrame('logitsMs'), backbone: perFrame('backboneMs'), codec: perFrame('codecMs') },
       memoryMB: await memoryMB(),
     };

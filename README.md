@@ -48,24 +48,25 @@ if (isSupported()) {
 
 Create one `VieneuTTS` and keep it: each instance holds its own copy of the model. Sentences are generated one at a time, in the order asked.
 
-To start playing before the sentence is complete (most useful on slower devices), take the audio piece by piece with `onAudio`:
+To start playing before the sentence is complete, play it piece by piece with `StreamPlayer`. Where the device generates slower than speech plays, it holds back just enough first (measured as the pieces come, against the sentence's estimated length) to play the rest without gaps:
 
 ```ts
-const ctx = new AudioContext(); // created or resumed on a click
-let next = 0;
-await tts.synthesize(text, {
-  onAudio: (piece) => {
-    const buffer = ctx.createBuffer(1, piece.length, 48000);
-    buffer.copyToChannel(piece, 0);
-    const source = ctx.createBufferSource();
-    source.buffer = buffer;
-    source.connect(ctx.destination);
-    next = Math.max(next, ctx.currentTime + 0.1);
-    source.start(next);
-    next += buffer.duration;
-  },
-});
+import { StreamPlayer } from 'vieneu-tts-web';
+
+const player = new StreamPlayer({ onBuffering: (b) => (status.textContent = b ? 'buffering…' : '') });
+
+button.onclick = async () => {
+  player.unlock(); // on a user gesture: browsers start audio only then
+  player.start(); // a new sentence: whatever was playing stops
+  await tts.synthesize(text, {
+    onEstimate: (e) => player.expect(e),
+    onAudio: (piece) => player.push(piece),
+  });
+  player.end(); // play what is held back
+};
 ```
+
+Or take the pieces with `onAudio` and play them your own way.
 
 ## API
 
@@ -80,7 +81,7 @@ await tts.synthesize(text, {
 | `files` | Other URLs for some model files (copies of the same files, e.g. on your own server), by name: see `MODEL_FILES`. |
 | `cacheName` | Cache API bucket for the downloads (default `CACHE_NAME`); `null` downloads every time. |
 
-- **`synthesize(text, { voice?, signal?, onAudio? }): Promise<{ audio, sampleRate, stats }>`** — speech for `text`, read the way VieNeu-TTS's server reads it: split into chunks of up to 256 characters at sentence (then clause) boundaries, normalized, phonemized, and joined with VieNeu's pauses. `audio` is a mono `Float32Array` at 48 kHz. `onAudio(piece)` gets it piece by piece (~0.8 s each, in order) as it is generated; the pieces joined are `audio`. Aborting `signal` rejects with an `AbortError` and stops the model at the next frame (every 80 ms of audio). `stats` says where the time went (`SpeechStats`: total, first audio, frames, and each stage), to compare devices or tune `threads`. Loads the model first if needed.
+- **`synthesize(text, { voice?, signal?, onAudio?, onEstimate? }): Promise<{ audio, sampleRate, stats }>`** — speech for `text`, read the way VieNeu-TTS's server reads it: split into chunks of up to 256 characters at sentence (then clause) boundaries, normalized, phonemized, and joined with VieNeu's pauses. `audio` is a mono `Float32Array` at 48 kHz. `onAudio(piece)` gets it piece by piece (~0.8 s each, in order) as it is generated; the pieces joined are `audio`. `onEstimate({ seconds, maxSeconds })` comes first: the speech's likely length (by its syllables; voices take 0.85–1.35× of it) and its longest (the chunks' frame caps). Aborting `signal` rejects with an `AbortError` and stops the model at the next frame (every 80 ms of audio). `stats` says where the time went (`SpeechStats`: total, first audio, frames, and each stage), to compare devices or tune `threads`. Loads the model first if needed.
 - **`load(): Promise<void>`** — download (the first time) and start the model ahead of the first sentence. Rejects if a download fails; calling again retries.
 - **`dispose()`** — stop the worker and free its memory; pending sentences reject.
 
@@ -89,6 +90,7 @@ await tts.synthesize(text, {
 - **`listVoices(): Promise<VoiceInfo[]>`** — the 25 preset voices (`{ name, description, gender, region }`), featured ones first. `DEFAULT_VOICE` is `'Hải Đăng'`, VieNeu's default.
 - **`isSupported()`**, **`supportIssue()`** — whether this browser can run the model; the reason if not: `'missing-api'` (no Web Workers or WebAssembly SIMD) or `'too-small'` (the browser reports under 2 GB of memory). Since 0.4.0, pages that are not cross-origin isolated are no longer turned away (`'not-isolated'` is not returned any more), nor devices with few cores. **`hasWasmSimd()`** — the SIMD check alone.
 - **`MODEL_FILES`**, **`DOWNLOAD_SIZE`**, **`CACHE_NAME`**, **`clearCache()`** — the files downloaded (pinned revisions), their total size, and where they are kept.
+- **`StreamPlayer`** — plays a sentence while it is generated (see [Usage](#usage)): `unlock()` (on a user gesture), `start(estimate?)`, `expect(estimate)`, `push(piece)`, `end()`, `stop()`. Options: `context` (an `AudioContext` of yours), `minLead` (seconds held at least, 0.15), `onBuffering(holding)`.
 - **`toWav(audio, sampleRate): Blob`**, **`toInt16(audio)`** — helpers to play or store the audio.
 
 ## Bundlers

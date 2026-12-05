@@ -26,6 +26,11 @@ export type Response =
   | { type: 'progress'; loaded: number; total: number }
   | { type: 'ready' }
   | { type: 'load-error'; message: string }
+  /**
+   * Before a sentence's audio, its length: likely (by its syllables) and at most (its chunks'
+   * frame caps), pauses included, in seconds.
+   */
+  | { type: 'estimate'; id: number; seconds: number; maxSeconds: number }
   /** The next piece of a sentence's audio, in order (~0.8 s). */
   | { type: 'audio'; id: number; audio: Float32Array }
   /** The sentence is complete: its audio is the pieces sent before, joined. */
@@ -40,6 +45,8 @@ export interface SpeechStats {
   firstAudioMs: number;
   /** Audio frames generated, 12.5 a second of speech. */
   frames: number;
+  /** The chunks' frame caps, added up: what `frames` could have been at most. */
+  maxFrames: number;
   /**
    * Preparing each chunk's prompt (text, phonemes) and waiting for the backbone's prefill to
    * read it. In its own worker it reads the next chunk's prompt during this chunk: only what
