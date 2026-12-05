@@ -20,6 +20,11 @@ export interface VieneuOptions {
    * its own unless the browser says the device has under 4 GB of memory.
    */
   prefillWorker?: boolean;
+  /**
+   * Relaxed SIMD where the browser has it (Chrome): ~1.6× faster. `false` runs the kernels of
+   * browsers without it (the same results for the int8 layers), to compare. Default: true.
+   */
+  relaxedSimd?: boolean;
   /** Other URLs for the model files (copies of the same files, e.g. on your own server). */
   files?: Partial<Record<ModelFileName, string>>;
   /** Cache API bucket the downloads are kept in; `null` downloads them every time. */
@@ -69,7 +74,7 @@ const defaultThreads = (): number | undefined =>
   typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches ? 2 : undefined;
 
 /**
- * VieNeu-TTS in a Web Worker. One instance holds one copy of the model (~400–550 MB of memory
+ * VieNeu-TTS in a Web Worker. One instance holds one copy of the model (~350–500 MB of memory
  * once loaded): create it once and keep it.
  */
 export class VieneuTTS {
@@ -146,8 +151,8 @@ export class VieneuTTS {
       e.preventDefault();
       this.reset(new Error(e.message || 'VieNeu worker failed'));
     };
-    const { threads = defaultThreads(), prefillWorker, files, cacheName = CACHE_NAME } = this.options;
-    this.post(worker, { type: 'init', config: { threads, prefillWorker, files, cacheName } });
+    const { threads = defaultThreads(), prefillWorker, relaxedSimd, files, cacheName = CACHE_NAME } = this.options;
+    this.post(worker, { type: 'init', config: { threads, prefillWorker, relaxedSimd, files, cacheName } });
     this.worker = worker;
     return worker;
   }

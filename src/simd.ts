@@ -893,6 +893,16 @@ export interface Quantized {
 
 const PAGE = 65536;
 
+let relaxedDefault = RELAXED_SIMD;
+
+/**
+ * Whether arenas made from now on in this worker use relaxed SIMD by default (where the
+ * browser has it): false runs the plain kernels, as browsers without it do (to compare).
+ */
+export function useRelaxedSimd(on: boolean): void {
+  relaxedDefault = on && RELAXED_SIMD;
+}
+
 /** Sizes of an arena's scratch space. */
 export interface ArenaScratch {
   /** Longest of matvec's vectors (a multiple of 16). */
@@ -939,7 +949,7 @@ export class SimdArena {
   private readonly qOut: Int32Array;
 
   /** Room for `bytes` of arrays (each aligned to 16 bytes: count 16 more each), plus scratch. */
-  constructor(bytes: number, { h = 0, maxRows = 0, maxK = 0, maxN = 0, shared = false, relaxed = RELAXED_SIMD }: ArenaScratch = {}) {
+  constructor(bytes: number, { h = 0, maxRows = 0, maxK = 0, maxN = 0, shared = false, relaxed = relaxedDefault }: ArenaScratch = {}) {
     if (h % 16) throw new Error('simd: h must be a multiple of 16');
     this.end = bytes + (h + maxRows + maxN) * 4 + maxK * 8 + h * 2 + 5 * 16; // + room to align the scratch arrays
     const pages = Math.ceil(this.end / PAGE);

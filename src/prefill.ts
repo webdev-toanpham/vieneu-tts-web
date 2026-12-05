@@ -86,6 +86,8 @@ export interface PrefillInit {
   shape: BackboneShape;
   /** Threads for its matrix products (prefillThreads). */
   threads: number;
+  /** Relaxed SIMD where the browser has it (simd.ts useRelaxedSimd). */
+  relaxed: boolean;
 }
 
 /** Model worker → prefill worker. */

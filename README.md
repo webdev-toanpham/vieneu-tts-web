@@ -2,14 +2,23 @@
 
 [VieNeu-TTS](https://github.com/pnnbao97/VieNeu-TTS) v3 Turbo — Vietnamese text-to-speech — running entirely in the browser: no server, no Python. The model runs in Web Workers, on WebAssembly SIMD kernels of its own (no ONNX Runtime): its int8 layers read each prompt at once, then generate frame by frame, with the audio codec beside them; the text side of VieNeu (normalization of numbers, dates, money, units, URLs…, phonemization, chunking, pauses) is ported to TypeScript, with [sea-g2p](https://github.com/pnnbao97/sea-g2p) compiled to WebAssembly.
 
-> **Tiếng Việt:** Chạy giọng đọc VieNeu-TTS v3 Turbo ngay trong trình duyệt, không cần máy chủ. Lần đầu tải ~272 MB model (giữ lại trong bộ nhớ đệm của trình duyệt), sau đó tạo giọng nhanh gấp ~5 lần thời gian nói trên máy tính và phát ngay khi đoạn đầu tiên sẵn sàng. Điện thoại: đang thử nghiệm; trên iPhone 13 Pro Max (iOS 26.5) tạo giọng nhanh gấp ~2.5 lần thời gian nói, bắt đầu phát sau ~1.2 s (trang `demo/bench.html` đo tốc độ trên máy).
+> **Tiếng Việt:** Chạy giọng đọc VieNeu-TTS v3 Turbo ngay trong trình duyệt, không cần máy chủ, trên máy tính lẫn điện thoại: chỉ cần trình duyệt có WebAssembly SIMD (Chrome/Edge 91+, Firefox 114+, Safari 16.4+), không bắt buộc cross-origin isolation, ~350–500 MB bộ nhớ. Lần đầu tải ~272 MB model (giữ lại trong bộ nhớ đệm của trình duyệt). Trên Chrome máy Mac M4: tạo giọng nhanh gấp ~8 lần thời gian nói, phát sau ~0.3 s. Máy chậm hơn tốc độ đọc thì `StreamPlayer` đệm vừa đủ một lần rồi phát liền mạch. Trang `demo/bench.html` đo tốc độ trên máy.
 
-**Status: experimental.** Measured in Chrome on an Apple M4 MacBook (cross-origin isolated): speech is generated ~5× faster than it plays (RTF ~0.2) and, streamed with `onAudio`, starts playing ~0.55 s after the request; the first load downloads ~272 MB and later loads take under a second from the cache. By default the prompts are read in a worker of their own, with a second copy of the backbone's weights (~150 MB); `prefillWorker: false` reads them in the model's worker instead (one copy, RTF ~0.21 there), as on devices whose browser says they have under 4 GB of memory.
+**Status: experimental.** Measured in Chrome on an Apple M4 Mac mini, long text (~19 s of speech), model loaded from the cache:
+
+| Page | Kernels | Prompts read | RTF | First audio |
+| --- | --- | --- | --- | --- |
+| cross-origin isolated | relaxed SIMD | own worker, 4 threads | 0.12 | 0.30 s |
+| cross-origin isolated | plain SIMD (as Safari) | own worker, 4 threads | 0.18 | 0.53 s |
+| not isolated | relaxed SIMD | own worker, 1 thread | 0.13 | 0.60 s |
+| not isolated | plain SIMD | model's worker, 1 thread | 0.29 | 1.33 s |
+
+RTF is generation time over speech time (under 1: faster than speech plays). The first load downloads ~272 MB; later loads take under a second from the cache. On the same machine slowed to a quarter of its speed (every thread of the browser's renderer stopped 3/4 of the time), as a stand-in for a low-end Android phone (relaxed SIMD, prompts read in the model's worker, not isolated): RTF 0.61, first audio 2.6 s. Slowed to a twelfth, speech came at 0.7× real time; `StreamPlayer` held back 1.5 s once, then played all 18 s without a gap. Phones: an iPhone 13 Pro Max ran 0.3.0 at RTF ~0.4 (2 threads); 0.4.0 is yet to be measured there.
 
 ## Requirements
 
 - **A browser with WebAssembly SIMD and module workers**: Chrome or Edge 91+, Firefox 114+, Safari 16.4+, on a computer or a phone. `supportIssue()` tells whether this one can run the model.
-- **Memory**: the model takes ~400 MB once loaded with `prefillWorker: false`, ~550 MB with the prompts read in a worker of their own (the default, except where the browser says the device has under 4 GB). Devices that report under 2 GB are turned away (`'too-small'`).
+- **Memory**: the model takes ~350 MB once loaded with `prefillWorker: false` (its WebAssembly memories: backbone 150 MB, sea-g2p 65, codec 80, tables and acoustic decoder 22), ~500 MB with the prompts read in a worker of their own (the default, except where the browser says the device has under 4 GB: a second copy of the backbone). Devices that report under 2 GB are turned away (`'too-small'`).
 
 What makes it faster, where available:
 
@@ -77,6 +86,7 @@ Or take the pieces with `onAudio` and play them your own way.
 | `onProgress({ loaded, total })` | Download progress in bytes, while the model loads for the first time. |
 | `threads` | Threads reading the prompts (their int8 matrix products). The frames are generated on one thread and the audio decoded on another (the codec's worker) either way. Default: up to 4 on a computer, 2 on a phone or tablet (an iPhone 13 Pro Max has two fast cores); always 1 when the page is not cross-origin isolated. |
 | `prefillWorker` | Read each chunk's prompt in a worker of its own, while the chunk before is generated (`true`), or in the model's worker between chunks (`false`: ~150 MB less memory, a little slower). Default: `true`, unless the browser says the device has under 4 GB of memory. |
+| `relaxedSimd` | `false` runs the plain SIMD kernels even where the browser has relaxed SIMD (as browsers without it do), to compare. Default: `true`. |
 | `ortWasmPaths` | Deprecated, ignored: ONNX Runtime is no longer used (since 0.4.0). |
 | `files` | Other URLs for some model files (copies of the same files, e.g. on your own server), by name: see `MODEL_FILES`. |
 | `cacheName` | Cache API bucket for the downloads (default `CACHE_NAME`); `null` downloads every time. |

@@ -8,6 +8,7 @@
 //   ?local       model files from /models/ (copies in demo/public/models/), not cached
 //   ?cache=name  with ?local: cache them, in Cache API bucket bench-<name>
 //   ?prefill=worker|local   where the prompts are read (default: by the device's memory)
+//   ?relaxed=0   the plain kernels, as in browsers without relaxed SIMD
 import { MODEL_FILES, VieneuTTS, supportIssue, type ModelFileName, type SpeechStats } from '../src/index';
 import { RELAXED_SIMD } from '../src/simd';
 
@@ -108,6 +109,7 @@ async function bench(config: Config): Promise<Result> {
   const tts = new VieneuTTS({
     threads,
     prefillWorker: params.has('prefill') ? params.get('prefill') === 'worker' : undefined,
+    relaxedSimd: params.get('relaxed') !== '0',
     files,
     cacheName: files && !params.has('cache') ? null : files ? `bench-${params.get('cache')}` : undefined,
     onProgress: ({ loaded, total }) => (run.textContent = `Đang tải ${Math.floor((loaded / total) * 100)}%`),

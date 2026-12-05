@@ -26,11 +26,11 @@ function fakeContext(clock: { t: number }) {
 }
 
 /** Plays a sentence of `pieces` pieces of 0.8 s (the first 0.32 s, after `first` s) that come at `rate` × real time. */
-function play(player: StreamPlayer, clock: { t: number }, rate: number, pieces: number, first = 1) {
+function play(player: StreamPlayer, clock: { t: number }, rate: number, pieces: number, first = 1, late: Record<number, number> = {}) {
   clock.t = first;
   for (let i = 0; i < pieces; i++) {
     const seconds = i === 0 ? 0.32 : 0.8;
-    if (i) clock.t += seconds / rate;
+    if (i) clock.t += seconds / rate + (late[i] ?? 0);
     player.push(new Float32Array(Math.round(seconds * 48000)));
   }
   player.end();
@@ -74,6 +74,13 @@ describe('StreamPlayer', () => {
       expect(buffering[0]).toBe(true);
       expect(buffering.filter((b) => b)).toHaveLength(1);
     }
+  });
+
+  it('allows for a piece coming late near real time (a chunk starting)', () => {
+    const { clock, starts, player } = setup();
+    player.start({ seconds: 10, maxSeconds: 24 });
+    play(player, clock, 1.05, 14, 1, { 7: 0.4 }); // as measured at 8× slowdown (worker mode)
+    expect(gaps(starts).every((g) => g === 0)).toBe(true);
   });
 
   it('holds back again if it runs dry, and starts the next sentence at the last one’s rate', () => {

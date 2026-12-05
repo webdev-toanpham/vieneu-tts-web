@@ -9,6 +9,8 @@ export interface WorkerConfig {
   threads?: number;
   /** The prefill in a worker of its own (true) or the model's (false); default: by the device's memory. */
   prefillWorker?: boolean;
+  /** false: the plain int8 kernels even where the browser has relaxed SIMD. */
+  relaxedSimd?: boolean;
   files?: Partial<Record<ModelFileName, string>>;
   /** null: no caching. */
   cacheName: string | null;

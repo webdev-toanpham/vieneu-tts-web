@@ -96,6 +96,8 @@ export type CodecRequest =
       spec: CodecSpec;
       /** Most frames a call decodes. */
       maxFrames: number;
+      /** Relaxed SIMD where the browser has it (simd.ts useRelaxedSimd); default true. */
+      relaxed?: boolean;
     }
   | { type: 'decode'; id: number; stream: number; codes: Int32Array };
 

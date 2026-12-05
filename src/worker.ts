@@ -25,7 +25,7 @@ import { CodecWorker, LocalCodec, type Codec, type CodecSpec, type Decoded } fro
 import { MossDecoder } from './moss';
 import { BackboneDecoder, type BackboneShape } from './backbone';
 import { LocalPrefill, PrefillWorker, prefillThreads, type Prefill, type Prefilled } from './prefill';
-import { SimdArena } from './simd';
+import { SimdArena, useRelaxedSimd } from './simd';
 
 declare const self: DedicatedWorkerGlobalScope;
 
@@ -53,6 +53,7 @@ let settings: WorkerConfig = { cacheName: null };
 
 function configure(c: WorkerConfig): void {
   settings = c;
+  useRelaxedSimd(c.relaxedSimd !== false);
 }
 
 /**
@@ -213,7 +214,7 @@ function loadModel(): Promise<Model> {
       if (inWorker)
         try {
           const worker = new Worker(new URL('./prefill-worker.ts', import.meta.url), { type: 'module' });
-          return await PrefillWorker.start(worker, { graph: prefillGraph, data: weights, shape: BACKBONE, threads }, died);
+          return await PrefillWorker.start(worker, { graph: prefillGraph, data: weights, shape: BACKBONE, threads, relaxed: settings.relaxedSimd !== false }, died);
         } catch (err) {
           inPlace('prefill', err);
           // This copy has no room for the prefill's arrays: load it again with them.
@@ -225,7 +226,7 @@ function loadModel(): Promise<Model> {
       if (typeof Worker !== 'undefined')
         try {
           const worker = new Worker(new URL('./codec-worker.ts', import.meta.url), { type: 'module' });
-          return await CodecWorker.start(worker, { model: await get('codec'), data: await get('codecData'), spec, maxFrames: CODEC_GROUP }, died);
+          return await CodecWorker.start(worker, { model: await get('codec'), data: await get('codecData'), spec, maxFrames: CODEC_GROUP, relaxed: settings.relaxedSimd !== false }, died);
         } catch (err) {
           inPlace('codec', err);
         }

@@ -3,6 +3,7 @@
 // worker: prompt embeddings in, the backbone's state after them out, in the order asked.
 
 import { BackboneDecoder } from './backbone';
+import { useRelaxedSimd } from './simd';
 import { buffersOf, prefillThreads, type PrefillRequest, type PrefillResponse, type Prefilled } from './prefill';
 
 declare const self: DedicatedWorkerGlobalScope;
@@ -16,6 +17,7 @@ const isolated = () => !!(globalThis as { crossOriginIsolated?: boolean }).cross
 self.onmessage = (e: MessageEvent<PrefillRequest>) => {
   const msg = e.data;
   if (msg.type === 'init') {
+    useRelaxedSimd(msg.relaxed);
     void (async () => {
       const b = BackboneDecoder.load(new Uint8Array(msg.graph), new Uint8Array(msg.data), { ...msg.shape, shared: isolated() && msg.threads > 1 });
       await prefillThreads(b, msg.threads, () => new Worker(new URL('./helper.ts', import.meta.url), { type: 'module' }));

@@ -4,9 +4,11 @@
 // Where speech comes at a rate r (seconds of audio per second) below 1, playing the rest R
 // of it straight through needs R·(1/r − 1) seconds held before starting: the player measures
 // r as the pieces come, estimates R from the sentence's estimated length (onEstimate), and
-// holds back that much (then plays everything at once when the sentence is complete). Where
-// speech comes faster than it plays, it starts at once. If it runs dry anyway (the rate
-// dropped, the voice speaks slower than estimated), it holds back again, by the new numbers.
+// holds back that much (then plays everything at once when the sentence is complete). The
+// pieces come in bursts (a piece every 0.8 s of audio, later at a chunk's start), so it also
+// holds the wait for the next piece: well above real time that is the first piece itself.
+// If it runs dry anyway (the rate dropped, the voice speaks slower than estimated), it holds
+// back again, by the new numbers.
 
 import type { SpeechEstimate } from './tts';
 
@@ -122,11 +124,14 @@ export class StreamPlayer {
     // Before a second piece, the last sentence's rate (none: wait for it).
     const rate = this.rate() || this.lastRate;
     if (!rate) return Infinity;
-    if (rate >= SAFETY) return this.minLead;
+    // The wait for the next piece, in seconds of playing (pieces are ~0.8 s).
+    const piece = this.pieces > 1 ? (this.received - this.first) / (this.pieces - 1) : 0.8;
+    const burst = piece / rate;
+    if (rate >= 1) return Math.max(this.minLead, burst);
     const e = this.estimate;
     const likely = e ? Math.min(e.seconds * SLOW_VOICE, e.maxSeconds) : 2 * this.received;
     const rest = Math.max(likely - this.received, 0.1 * likely);
-    return Math.max(this.minLead, rest * (1 / rate - 1) * SAFETY);
+    return Math.max(this.minLead, rest * (1 / rate - 1) * SAFETY + burst);
   }
 
   private pump(): void {
