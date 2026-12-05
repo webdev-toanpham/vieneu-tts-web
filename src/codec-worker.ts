@@ -4,6 +4,7 @@
 
 import { LocalCodec, type CodecRequest, type CodecResponse } from './codec';
 import { MossDecoder } from './moss';
+import { useRelaxedSimd } from './simd';
 
 declare const self: DedicatedWorkerGlobalScope;
 
@@ -15,6 +16,7 @@ let codec: LocalCodec | null = null;
 self.onmessage = (e: MessageEvent<CodecRequest>) => {
   const msg = e.data;
   if (msg.type === 'init') {
+    useRelaxedSimd(msg.relaxed !== false);
     try {
       codec = new LocalCodec(MossDecoder.load(new Uint8Array(msg.model), new Uint8Array(msg.data), msg.spec, msg.maxFrames));
       post({ type: 'ready' });

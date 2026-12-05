@@ -2,14 +2,15 @@
 
 import { CACHE_NAME } from './files';
 
-export { VieneuTTS, type VieneuOptions, type SynthesizeOptions, type Speech } from './tts';
+export { VieneuTTS, type VieneuOptions, type SynthesizeOptions, type Speech, type SpeechEstimate } from './tts';
 export { DEFAULT_VOICE, listVoices, type VoiceInfo } from './voices';
-export { isSupported, supportIssue, type SupportIssue } from './support';
+export { hasWasmSimd, isSupported, supportIssue, type SupportIssue } from './support';
 export { CACHE_NAME, DOWNLOAD_SIZE, MODEL_FILES, type ModelFile, type ModelFileName } from './files';
 export type { OrtWasmPaths, SpeechStats } from './protocol';
 export { toInt16, toWav } from './wav';
+export { StreamPlayer, type StreamPlayerOptions } from './player';
 
 /** Deletes the downloaded model from the browser's cache (it downloads again when next needed). */
 export async function clearCache(cacheName: string = CACHE_NAME): Promise<boolean> {
-  return caches.delete(cacheName);
+  return typeof caches === 'undefined' ? false : caches.delete(cacheName);
 }

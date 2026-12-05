@@ -89,7 +89,7 @@ export class AcousticDecoder {
     if (!posName) throw new Error('acoustic: no position embedding');
 
     const ff = gate.n;
-    const scales = qkv.n + o.n + 2 * ff + down.n;
+    const scales = 2 * (qkv.n + o.n + 2 * ff + down.n); // and the column sums (relaxed SIMD)
     const scratch = 2 * H + 2 * H + 6 * H + 2 * H + 4 * ff + 2 * ff;
     const arena = new SimdArena(qkv.k * qkv.n + o.k * o.n + gate.k * 2 * ff + down.k * down.n + (scales + scratch) * 4 + 16 * 16, {
       maxK: Math.max(H, ff),

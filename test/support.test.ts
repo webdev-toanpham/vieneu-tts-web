@@ -1,35 +1,37 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { isSupported, supportIssue } from '../src/support';
+import { hasWasmSimd, isSupported, supportIssue } from '../src/support';
 
-/** A browser: cross-origin isolated, with the APIs the model needs, `cores` and `memory` reported. */
-function browser({ isolated = true, coarse = false, cores = 8, memory }: { isolated?: boolean; coarse?: boolean; cores?: number; memory?: number } = {}) {
-  vi.stubGlobal('window', { crossOriginIsolated: isolated, matchMedia: (q: string) => ({ matches: coarse && q === '(pointer: coarse)' }) });
+/** A browser with Web Workers, `cores` and `memory` reported. */
+function browser({ cores = 8, memory }: { cores?: number; memory?: number } = {}) {
   vi.stubGlobal('Worker', class {});
-  vi.stubGlobal('SharedArrayBuffer', globalThis.SharedArrayBuffer ?? class {});
-  vi.stubGlobal('caches', {});
   vi.stubGlobal('navigator', { hardwareConcurrency: cores, ...(memory === undefined ? {} : { deviceMemory: memory }) });
 }
 
 describe('supportIssue', () => {
   afterEach(() => vi.unstubAllGlobals());
 
-  it('accepts a computer and a phone alike', () => {
+  it('finds WebAssembly SIMD here (Node)', () => {
+    expect(hasWasmSimd()).toBe(true);
+  });
+
+  it('accepts computers and phones, isolated or not, with few cores or a little memory', () => {
     browser({ cores: 10, memory: 8 });
     expect(supportIssue()).toBeNull();
-    browser({ coarse: true, cores: 4 }); // Safari on an iPhone: 4 cores, no memory reported
+    browser({ cores: 4 }); // Safari on an iPhone: no memory reported
+    expect(supportIssue()).toBeNull();
+    browser({ cores: 2, memory: 2 }); // a small Android phone (3 GB reads as 2)
     expect(supportIssue()).toBeNull();
     expect(isSupported()).toBe(true);
   });
 
-  it('turns away small devices, pages without isolation, browsers without the APIs', () => {
-    browser({ coarse: true, cores: 8, memory: 2 });
+  it('turns away devices under 2 GB and browsers without workers or SIMD', () => {
+    browser({ memory: 1 });
     expect(supportIssue()).toBe('too-small');
-    browser({ cores: 2 });
-    expect(supportIssue()).toBe('too-small');
-    browser({ isolated: false });
-    expect(supportIssue()).toBe('not-isolated');
     browser();
-    vi.stubGlobal('caches', undefined);
+    vi.stubGlobal('Worker', undefined);
+    expect(supportIssue()).toBe('missing-api');
+    browser();
+    vi.stubGlobal('WebAssembly', { validate: () => false });
     expect(supportIssue()).toBe('missing-api');
     expect(isSupported()).toBe(false);
   });

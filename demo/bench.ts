@@ -7,9 +7,10 @@
 //   ?threads=2&length=medium   preselect      &run   run once on load
 //   ?local       model files from /models/ (copies in demo/public/models/), not cached
 //   ?cache=name  with ?local: cache them, in Cache API bucket bench-<name>
-import ortMjs from 'onnxruntime-web/ort-wasm-simd-threaded.mjs?url';
-import ortWasm from 'onnxruntime-web/ort-wasm-simd-threaded.wasm?url';
+//   ?prefill=worker|local   where the prompts are read (default: by the device's memory)
+//   ?relaxed=0   the plain kernels, as in browsers without relaxed SIMD
 import { MODEL_FILES, VieneuTTS, supportIssue, type ModelFileName, type SpeechStats } from '../src/index';
+import { RELAXED_SIMD } from '../src/simd';
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const out = $<HTMLPreElement>('out');
@@ -64,7 +65,7 @@ const log = (s: string) => {
   save(saved);
 };
 
-const info = { ua: navigator.userAgent, cores: navigator.hardwareConcurrency, memoryGB: (navigator as { deviceMemory?: number }).deviceMemory, issue: supportIssue(), isolated: crossOriginIsolated };
+const info = { ua: navigator.userAgent, cores: navigator.hardwareConcurrency, memoryGB: (navigator as { deviceMemory?: number }).deviceMemory, issue: supportIssue(), isolated: crossOriginIsolated, relaxedSimd: RELAXED_SIMD };
 
 function addRow(r: Result) {
   const f = r.frameMs as Record<string, number> | undefined;
@@ -106,8 +107,9 @@ async function bench(config: Config): Promise<Result> {
     : undefined;
   log(`— threads ${config.threads}, ${config.length} text`);
   const tts = new VieneuTTS({
-    ortWasmPaths: { mjs: ortMjs, wasm: ortWasm },
     threads,
+    prefillWorker: params.has('prefill') ? params.get('prefill') === 'worker' : undefined,
+    relaxedSimd: params.get('relaxed') !== '0',
     files,
     cacheName: files && !params.has('cache') ? null : files ? `bench-${params.get('cache')}` : undefined,
     onProgress: ({ loaded, total }) => (run.textContent = `Đang tải ${Math.floor((loaded / total) * 100)}%`),
@@ -132,6 +134,8 @@ async function bench(config: Config): Promise<Result> {
       rtf: +(stats.ms / 1000 / seconds).toFixed(2),
       firstAudioMs: Math.round(stats.firstAudioMs),
       prefillMs: Math.round(stats.prefillMs),
+      frames: stats.frames,
+      maxFrames: stats.maxFrames,
       frameMs: { acoustic: perFrame('acousticMs'), logits: perFrame('logitsMs'), backbone: perFrame('backboneMs'), codec: perFrame('codecMs') },
       memoryMB: await memoryMB(),
     };

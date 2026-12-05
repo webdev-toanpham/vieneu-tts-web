@@ -1,20 +1,43 @@
-// The backbone's prefill: reading a chunk's prompt at once (ONNX Runtime, prefill-ort.ts).
-//
-// It runs in a worker of its own (prefill-worker.ts), so that the next chunk's prompt is
-// read while this chunk's frames are generated: on a phone, the prefill was about a third
-// of a sentence's time, between the chunks. Where a worker cannot start another, it runs
-// in place, between the chunks.
+// The backbone's prefill: reading a chunk's prompt at once (backbone.ts prefill), in one of
+// two places:
+// - in a worker of its own (prefill-worker.ts), with its own copy of the backbone's weights
+//   (~110 MB): the next chunk's prompt is read while this chunk's frames are generated, and
+//   its cache handed over (backbone.ts start);
+// - in the model's worker, into the backbone's own cache, between the chunks: one copy of
+//   the weights, for devices short of memory (and where a worker cannot start another).
 
-/** A prompt read: the backbone's state after it, where the steps go on from (backbone.ts start). */
+import type { BackboneDecoder, BackboneShape } from './backbone';
+import { Pool } from './pool';
+
+/**
+ * Threads for the prefill's matrix products, `threads` in all (helpers made by `spawn`), if
+ * the page is cross-origin isolated (else, or if they will not start, one: returns null).
+ */
+export async function prefillThreads(backbone: BackboneDecoder, threads: number, spawn: () => Worker): Promise<Pool | null> {
+  if (threads < 2 || !(globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated || !(backbone.memory.buffer instanceof SharedArrayBuffer)) return null;
+  try {
+    const pool = await Pool.create(threads, backbone.memory, backbone.relaxed, spawn);
+    backbone.useThreads(pool);
+    return pool;
+  } catch (err) {
+    console.warn(`vieneu-tts-web: the prefill runs on one thread (${err instanceof Error ? err.message : String(err)})`);
+    return null;
+  }
+}
+
+/** A prompt read: the backbone's state after it, where the steps go on from. */
 export interface Prefilled {
   /** The hidden state of the prompt's last position (H floats). */
   hidden: Float32Array;
-  /** Each layer's keys and values, [kvHeads][length][headDim]. */
-  keys: Float32Array[];
-  values: Float32Array[];
+  /**
+   * Read in another worker: each layer's keys and values, [kvHeads][length][headDim], for
+   * backbone.ts start(). Absent if read into the backbone's own cache.
+   */
+  keys?: Float32Array[];
+  values?: Float32Array[];
   /** Positions read. */
   length: number;
-  /** Time ONNX Runtime took. */
+  /** Time the prefill took. */
   ms: number;
 }
 
@@ -27,34 +50,45 @@ export interface Prefill {
   dispose(): void;
 }
 
-/** What ONNX Runtime needs: the prefill graph and the backbone's weights, and its settings. */
-export interface PrefillInit {
-  graph: ArrayBuffer;
-  data: ArrayBuffer;
-  /** ONNX Runtime's threads (1 if the page is not cross-origin isolated). */
-  threads: number;
-  wasmPaths?: string | { mjs?: string; wasm?: string };
-}
-
-/** The prefill in this worker. */
+/** The prefill in this worker, into `backbone`'s cache, a layer at a time with `pause()` in between. */
 export class LocalPrefill implements Prefill {
   readonly parallel = false;
 
-  private constructor(private readonly runner: (embeds: Float32Array, length: number) => Promise<Prefilled>) {}
+  constructor(
+    private readonly backbone: BackboneDecoder,
+    private readonly pause: () => Promise<void>,
+    private readonly pool: Pool | null = null,
+  ) {}
 
-  static async start(init: PrefillInit): Promise<LocalPrefill> {
-    const { openPrefill } = await import('./prefill-ort');
-    return new LocalPrefill(await openPrefill(init));
+  async run(embeds: Float32Array, length: number): Promise<Prefilled> {
+    const t = performance.now();
+    const steps = this.backbone.prefillSteps(embeds, length);
+    for (;;) {
+      const r = steps.next();
+      if (r.done) return { hidden: r.value, length, ms: performance.now() - t };
+      // Audio decoded meanwhile goes on to the page.
+      await this.pause();
+    }
   }
 
-  run(embeds: Float32Array, length: number): Promise<Prefilled> {
-    return this.runner(embeds, length);
+  dispose(): void {
+    this.pool?.dispose();
+    this.backbone.useThreads(null);
   }
-
-  dispose(): void {}
 }
 
 // ── In a worker of its own ────────────────────────────────────────────────────────────
+
+/** What the prefill worker needs: the backbone graph (for its weights' names), its weights, its shape. */
+export interface PrefillInit {
+  graph: ArrayBuffer;
+  data: ArrayBuffer;
+  shape: BackboneShape;
+  /** Threads for its matrix products (prefillThreads). */
+  threads: number;
+  /** Relaxed SIMD where the browser has it (simd.ts useRelaxedSimd). */
+  relaxed: boolean;
+}
 
 /** Model worker → prefill worker. */
 export type PrefillRequest = ({ type: 'init' } & PrefillInit) | { type: 'run'; id: number; embeds: Float32Array; length: number };
@@ -130,5 +164,5 @@ export class PrefillWorker implements Prefill {
   }
 }
 
-/** The buffers of `p`, to hand over (each array owns its buffer: prefill-ort.ts). */
-export const buffersOf = (p: Prefilled): ArrayBuffer[] => [p.hidden, ...p.keys, ...p.values].map((a) => a.buffer as ArrayBuffer);
+/** The buffers of `p`, to hand over (each array owns its buffer). */
+export const buffersOf = (p: Prefilled): ArrayBuffer[] => [p.hidden, ...(p.keys ?? []), ...(p.values ?? [])].map((a) => a.buffer as ArrayBuffer);

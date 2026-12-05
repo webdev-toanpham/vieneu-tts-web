@@ -1,7 +1,8 @@
-// Builds dist/: index.js (the page side), worker.js (the model), and prefill-worker.js and
-// codec-worker.js (the backbone's prefill and the audio codec, started by worker.js), as ES
-// modules that a bundler (Vite, webpack…) or the browser itself can load; onnxruntime-web
-// stays an import. Plus sea-g2p's WebAssembly next to the worker. (`npm run build` then emits the types.)
+// Builds dist/: index.js (the page side), worker.js (the model), and prefill-worker.js,
+// codec-worker.js and helper.js (the backbone's prefill, the audio codec and the prefill's
+// helper threads, started by worker.js and prefill-worker.js), as ES
+// modules that a bundler (Vite, webpack…) or the browser itself can load, with no
+// dependencies. Plus sea-g2p's WebAssembly next to the worker. (`npm run build` then emits the types.)
 import { copyFileSync, rmSync } from 'node:fs';
 import { rolldown } from 'rolldown';
 
@@ -17,15 +18,15 @@ const bundle = await rolldown({
     worker: at('src/worker.ts'),
     'prefill-worker': at('src/prefill-worker.ts'),
     'codec-worker': at('src/codec-worker.ts'),
+    helper: at('src/helper.ts'),
   },
-  external: [/^onnxruntime-web(\/|$)/],
   plugins: [
     {
       // In the sources the workers are .ts files (bundlers compile them); in dist, .js. The
       // modules that start them are entries, at the root of dist/ like the workers.
       name: 'worker-url',
       transform(code, id) {
-        const starts = { '/src/tts.ts': ['worker'], '/src/worker.ts': ['prefill-worker', 'codec-worker'] };
+        const starts = { '/src/tts.ts': ['worker'], '/src/worker.ts': ['prefill-worker', 'codec-worker', 'helper'], '/src/prefill-worker.ts': ['helper'] };
         const file = Object.keys(starts).find((f) => id.endsWith(f));
         if (!file) return null;
         for (const name of starts[file]) {

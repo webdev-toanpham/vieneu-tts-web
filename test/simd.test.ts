@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { matvec } from '../src/model';
-import { SimdArena } from '../src/simd';
+import { RELAXED_SIMD, SimdArena } from '../src/simd';
+import { quantize } from '../src/layers';
+import { SerialPool, columns } from '../src/pool';
 
 describe('SimdArena', () => {
   it('multiplies int16 rows by int8 matrices exactly (qgemv)', () => {
     for (const [k, n] of [[4, 16], [768, 2304], [2048, 768], [12, 48]]) {
-      const arena = new SimdArena(k * n + 16, { maxK: k, maxN: n });
+      const arena = new SimdArena(k * n + 16, { maxK: k, maxN: n, relaxed: false });
       const w = Int8Array.from({ length: k * n }, (_, i) => ((i * 2654435761) >>> 24) - 128);
       const x = Int16Array.from({ length: k }, (_, i) => ((i * 40503) % 511) - 255);
       const out = new Int32Array(n);
@@ -126,7 +128,7 @@ describe('SimdArena qlinear and silu_mul', () => {
   it('quantizes, multiplies and scales as int8LinearJs does, bit for bit', async () => {
     const { packLinear, int8LinearJs } = await import('../src/layers');
     const [k, n, rows] = [768, 2304, 2];
-    const arena = new SimdArena(k * n + 2 * n * 4 + (rows * (k + n) * 4) * 2 + 256, { maxK: k, maxN: n });
+    const arena = new SimdArena(k * n + 2 * n * 4 + (rows * (k + n) * 4) * 2 + 256, { maxK: k, maxN: n, relaxed: false });
     const w = Int8Array.from({ length: k * n }, (_, i) => ((i * 2654435761) >>> 24) - 128);
     const scale = Float32Array.from({ length: n }, (_, j) => 0.001 + (j % 7) * 0.0003);
     const L = packLinear(arena, [{ k, n, w, scale }]);
@@ -149,6 +151,145 @@ describe('SimdArena qlinear and silu_mul', () => {
     for (let j = 0; j < n; j++) {
       const g = src[j];
       expect(dst[j]).toBeCloseTo((g / (1 + Math.exp(-g))) * src[n + j], 5);
+    }
+  });
+});
+
+describe('SimdArena qgemm and quant16 (the prefill’s int8 MatMuls)', () => {
+  it('quantizes as DynamicQuantizeLinear does (layers.ts quantize)', () => {
+    for (const count of [8, 768, 17 * 768, 3072 * 5]) {
+      const arena = new SimdArena(count * 6 + 64);
+      const x = arena.alloc(count);
+      x.forEach((_, i) => (x[i] = Math.sin(i * 0.731) * (1 + (i % 7)) + (i % 3 === 0 ? 0.25 : 0)));
+      const q = arena.allocInt16(count);
+      const expected = new Int16Array(count);
+      const scale = arena.quant16(x, count, q);
+      expect(scale).toBe(quantize(x, count, expected));
+      expect(q).toEqual(expected);
+    }
+  });
+
+  it('multiplies many rows at once, as qgemv does one row at a time', () => {
+    for (const [rows, k, n] of [[4, 4, 16], [8, 768, 1280], [20, 3072, 768], [12, 64, 208]]) {
+      const arena = new SimdArena(k * n + (rows * k * 2 + rows * n * 4 + n * 4) * 2 + 1024, { maxK: k, maxN: n, relaxed: false });
+      const w = Int8Array.from({ length: k * n }, (_, i) => ((i * 2654435761) >>> 24) - 128);
+      const scale = arena.alloc(n);
+      scale.forEach((_, j) => (scale[j] = 0.001 + j * 1e-5));
+      const L = { k, n, w: arena.packInt8(w, k, n), scale, sums: null };
+      const x = arena.allocInt16(rows * k);
+      x.forEach((_, i) => (x[i] = ((i * 40503) % 511) - 255));
+      const out = arena.alloc(rows * (n + 8));
+      arena.qgemm(x, rows, L, { scale: 0.0123, zp: 0 }, out, n + 8);
+      const acc = new Int32Array(n);
+      for (let r = 0; r < rows; r++) {
+        arena.qgemv(x.subarray(r * k, (r + 1) * k), L.w, k, n, acc);
+        const expected = Float32Array.from(acc, (a, j) => Math.fround(Math.fround(a) * Math.fround(Math.fround(0.0123) * scale[j])));
+        expect(out.subarray(r * (n + 8), r * (n + 8) + n)).toEqual(expected);
+      }
+    }
+  });
+});
+
+/** The same int8 product in two arenas, plain and relaxed: weights, scales and inputs alike. */
+function pair(k: number, n: number, rows: number, shared = false) {
+  const make = (relaxed: boolean) => {
+    const arena = new SimdArena(k * n + n * 8 + rows * (k * 2 + (k + n) * 4) * 2 + 1024, { maxK: k, maxN: n, relaxed, shared });
+    const w = Int8Array.from({ length: k * n }, (_, i) => ((i * 2654435761) >>> 24) - 128);
+    const scale = arena.alloc(n);
+    scale.forEach((_, j) => (scale[j] = 0.001 + (j % 7) * 0.0003));
+    const L = { k, n, w: arena.packInt8(w, k, n), scale, sums: arena.columnSums(w, k, n) };
+    const x = arena.alloc(rows * k);
+    x.forEach((_, i) => (x[i] = Math.sin(i * 0.731) * 3 - 0.4 + (i % 5 === 0 ? 2 : 0)));
+    return { arena, L, x, q: arena.allocInt16(rows * k), out: arena.alloc(rows * n) };
+  };
+  return { plain: make(false), relaxed: make(true) };
+}
+
+describe.skipIf(!RELAXED_SIMD)('The int8 kernels with relaxed SIMD', () => {
+  it('give the plain kernels’ results bit for bit (qlinear: one row or a few)', () => {
+    for (const [k, n, rows] of [[768, 2304, 1], [768, 1280, 2], [2048, 768, 3], [3072, 768, 1]]) {
+      const { plain, relaxed } = pair(k, n, rows);
+      plain.arena.qlinear(plain.x, rows, plain.L, plain.out);
+      relaxed.arena.qlinear(relaxed.x, rows, relaxed.L, relaxed.out);
+      expect(relaxed.out).toEqual(plain.out);
+    }
+  });
+
+  it('give the plain kernels’ results bit for bit (quantRows and qgemm, padding rows included)', () => {
+    for (const [k, n, rows] of [[768, 1280, 17], [3072, 768, 8], [768, 6144, 4]]) {
+      const padded = Math.ceil(rows / 4) * 4;
+      const { plain, relaxed } = pair(k, n, padded);
+      const [a, b] = [plain, relaxed].map((m) => {
+        const quant = m.arena.quantRows(m.x, rows, k, padded, m.q);
+        m.arena.qgemm(m.q, padded, m.L, quant, m.out);
+        return quant;
+      });
+      expect(b.scale).toBe(a.scale);
+      expect(relaxed.out).toEqual(plain.out);
+      // padding rows come out as zeros
+      expect(relaxed.out.subarray(rows * n).every((v) => v === 0)).toBe(true);
+    }
+  });
+});
+
+describe('qgemm on several threads (pool.ts)', () => {
+  it('splits the columns in multiples of 8 that cover them all', () => {
+    for (const [n, threads] of [[768, 4], [1280, 3], [6144, 6], [208, 4]]) {
+      const parts = Array.from({ length: threads }, (_, i) => columns(n, threads, i));
+      expect(parts[0][0]).toBe(0);
+      expect(parts[threads - 1][1]).toBe(n);
+      parts.forEach(([from, to], i) => {
+        expect(from % 8).toBe(0);
+        if (i) expect(from).toBe(parts[i - 1][1]);
+        expect(to - from).toBeGreaterThan(0);
+      });
+    }
+  });
+
+  it('gives what one thread gives, on a shared memory (plain and relaxed)', () => {
+    const [rows, k, n] = [12, 768, 1280];
+    const { plain, relaxed } = pair(k, n, rows, true);
+    for (const m of RELAXED_SIMD ? [plain, relaxed] : [plain]) {
+      expect(m.arena.memory.buffer).toBeInstanceOf(SharedArrayBuffer);
+      const quant = m.arena.quantRows(m.x, rows, k, rows, m.q);
+      m.arena.qgemm(m.q, rows, m.L, quant, m.out);
+      const one = m.out.slice();
+      m.out.fill(0);
+      m.arena.useThreads(new SerialPool(3, m.arena.memory, m.arena.relaxed));
+      m.arena.qgemm(m.q, rows, m.L, quant, m.out);
+      expect(m.out).toEqual(one);
+    }
+  });
+});
+
+describe('SimdArena matvec8 (logits against an int8 table)', () => {
+  it('scores rows as the float matvec scores their dequantized values, to the vector’s 14 bits', async () => {
+    const { EmbeddingRows } = await import('../src/model');
+    const [H, rows] = [768, 300];
+    const arena = new SimdArena(rows * H * 2 + rows * 8 + 1024, { h: H, maxRows: 1024 });
+    const data = Float32Array.from({ length: rows * H }, (_, i) => Math.sin(i * 0.37) * (1 + (i % 11)) * 0.01);
+    const table = EmbeddingRows.int8(data, H, (n) => arena.allocInt8(n), (n) => arena.alloc(n));
+    const dequantized = new Float32Array(rows * H);
+    for (let r = 0; r < rows; r++) table.get(r, dequantized, r * H);
+    const vec = Float32Array.from({ length: H + 5 }, (_, i) => Math.cos(i * 0.11) * 2);
+    const want = new Float32Array(rows - 7);
+    const got = new Float32Array(rows - 7);
+    matvec(dequantized, 7 * H, rows - 7, H, vec, 5, want);
+    arena.matvec8(table, 7, rows - 7, H, vec, 5, got);
+    const scale = Math.max(...want.map(Math.abs));
+    got.forEach((x, r) => expect(Math.abs(x - want[r])).toBeLessThan(scale * 1e-3));
+  });
+
+  it('keeps each value within half a step of its row’s scale', async () => {
+    const { EmbeddingRows } = await import('../src/model');
+    const H = 32;
+    const data = Float32Array.from({ length: 4 * H }, (_, i) => Math.sin(i) * (i < H ? 0 : 1 + i / 20));
+    const t = EmbeddingRows.int8(data, H);
+    const row = new Float32Array(H);
+    for (let r = 0; r < 4; r++) {
+      t.get(r, row);
+      const step = t.scales![r];
+      row.forEach((v, i) => expect(Math.abs(v - data[r * H + i])).toBeLessThanOrEqual(step / 2 + 1e-7));
     }
   });
 });

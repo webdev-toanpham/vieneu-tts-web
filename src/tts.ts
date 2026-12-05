@@ -6,18 +6,25 @@ import { DEFAULT_VOICE } from './voices';
 import { joinAudio } from './wav';
 
 export interface VieneuOptions {
-  /**
-   * Where ONNX Runtime's WebAssembly files are: a URL prefix, or `{ mjs, wasm }` with the URL
-   * of `ort-wasm-simd-threaded.mjs` and `.wasm`. Default: next to onnxruntime-web, as your
-   * bundler resolves it. Set it when that fails (e.g. Vite's dev server; see the README).
-   */
+  /** @deprecated Ignored: ONNX Runtime is no longer used (since 0.4.0). */
   ortWasmPaths?: OrtWasmPaths;
   /**
-   * ONNX Runtime's threads, for reading the prompts; the frames are generated on one thread
-   * and the audio decoded on another either way. Default: up to 4 on a computer, 2 on a phone
-   * or tablet (an iPhone has two fast cores); 1 when the page is not cross-origin isolated.
+   * Threads reading the prompts (their int8 matrix products); the frames are generated on one
+   * thread and the audio decoded on another either way. Default: up to 4 on a computer, 2 on
+   * a phone or tablet (an iPhone has two fast cores); 1 when the page is not cross-origin isolated.
    */
   threads?: number;
+  /**
+   * Read each chunk's prompt in a worker of its own, during the chunk before (true), or in
+   * the model's worker, between chunks (false: ~130 MB less memory). Default: in a worker of
+   * its own unless the browser says the device has under 4 GB of memory.
+   */
+  prefillWorker?: boolean;
+  /**
+   * Relaxed SIMD where the browser has it (Chrome): ~1.6× faster. `false` runs the kernels of
+   * browsers without it (the same results for the int8 layers), to compare. Default: true.
+   */
+  relaxedSimd?: boolean;
   /** Other URLs for the model files (copies of the same files, e.g. on your own server). */
   files?: Partial<Record<ModelFileName, string>>;
   /** Cache API bucket the downloads are kept in; `null` downloads them every time. */
@@ -37,6 +44,18 @@ export interface SynthesizeOptions {
    * are the `audio` the promise resolves with.
    */
   onAudio?: (audio: Float32Array) => void;
+  /**
+   * Before the first piece of audio, the speech's length in seconds: `seconds` likely (by its
+   * syllables, a little more than most voices take), `maxSeconds` at most (its chunks' frame
+   * caps). StreamPlayer buffers by it.
+   */
+  onEstimate?: (estimate: SpeechEstimate) => void;
+}
+
+/** A sentence's length before it is generated, in seconds (SynthesizeOptions.onEstimate). */
+export interface SpeechEstimate {
+  seconds: number;
+  maxSeconds: number;
 }
 
 export interface Speech {
@@ -55,7 +74,7 @@ const defaultThreads = (): number | undefined =>
   typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches ? 2 : undefined;
 
 /**
- * VieNeu-TTS in a Web Worker. One instance holds one copy of the model (~560 MB of memory
+ * VieNeu-TTS in a Web Worker. One instance holds one copy of the model (~350–500 MB of memory
  * once loaded): create it once and keep it.
  */
 export class VieneuTTS {
@@ -63,7 +82,13 @@ export class VieneuTTS {
   private nextId = 1;
   private readonly pending = new Map<
     number,
-    { resolve: (s: Speech) => void; reject: (err: Error) => void; pieces: Float32Array[]; onAudio?: (audio: Float32Array) => void }
+    {
+      resolve: (s: Speech) => void;
+      reject: (err: Error) => void;
+      pieces: Float32Array[];
+      onAudio?: (audio: Float32Array) => void;
+      onEstimate?: (estimate: SpeechEstimate) => void;
+    }
   >();
   private ready: Promise<void> | null = null;
   private settle: { resolve: () => void; reject: (err: Error) => void } | null = null;
@@ -83,7 +108,7 @@ export class VieneuTTS {
   }
 
   /** Speech for `text`, read like VieNeu-TTS's server reads it (numbers, dates, pauses…). */
-  synthesize(text: string, { voice = DEFAULT_VOICE, signal, onAudio }: SynthesizeOptions = {}): Promise<Speech> {
+  synthesize(text: string, { voice = DEFAULT_VOICE, signal, onAudio, onEstimate }: SynthesizeOptions = {}): Promise<Speech> {
     if (signal?.aborted) return Promise.reject(abortError());
     let worker: Worker;
     try {
@@ -94,7 +119,7 @@ export class VieneuTTS {
     void this.load().catch(() => undefined); // its failure is this sentence's error too
     const id = this.nextId++;
     return new Promise<Speech>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, pieces: [], onAudio });
+      this.pending.set(id, { resolve, reject, pieces: [], onAudio, onEstimate });
       signal?.addEventListener(
         'abort',
         () => {
@@ -126,8 +151,8 @@ export class VieneuTTS {
       e.preventDefault();
       this.reset(new Error(e.message || 'VieNeu worker failed'));
     };
-    const { ortWasmPaths, threads = defaultThreads(), files, cacheName = CACHE_NAME } = this.options;
-    this.post(worker, { type: 'init', config: { ortWasmPaths, threads, files, cacheName } });
+    const { threads = defaultThreads(), prefillWorker, relaxedSimd, files, cacheName = CACHE_NAME } = this.options;
+    this.post(worker, { type: 'init', config: { threads, prefillWorker, relaxedSimd, files, cacheName } });
     this.worker = worker;
     return worker;
   }
@@ -148,6 +173,14 @@ export class VieneuTTS {
     }
     const job = this.pending.get(msg.id);
     if (!job) return; // cancelled meanwhile
+    if (msg.type === 'estimate') {
+      try {
+        job.onEstimate?.({ seconds: msg.seconds, maxSeconds: msg.maxSeconds });
+      } catch (err) {
+        reportError(err);
+      }
+      return;
+    }
     if (msg.type === 'audio') {
       job.pieces.push(msg.audio);
       try {

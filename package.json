@@ -1,7 +1,7 @@
 {
   "name": "vieneu-tts-web",
-  "version": "0.3.0",
-  "description": "VieNeu-TTS v3 Turbo, Vietnamese text-to-speech, running in the browser: no server, ONNX Runtime Web + sea-g2p in WebAssembly.",
+  "version": "0.4.0",
+  "description": "VieNeu-TTS v3 Turbo, Vietnamese text-to-speech, running in the browser: no server, its own WebAssembly SIMD kernels + sea-g2p in WebAssembly.",
   "author": "ToanPham",
   "license": "Apache-2.0",
   "repository": {
@@ -44,9 +44,6 @@
     "typecheck": "tsc --noEmit",
     "demo": "vite --config demo/vite.config.js",
     "prepare": "npm run build"
-  },
-  "peerDependencies": {
-    "onnxruntime-web": "^1.31.1"
   },
   "devDependencies": {
     "onnxruntime-web": "^1.31.1",
