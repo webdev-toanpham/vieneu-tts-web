@@ -57,7 +57,7 @@ const defaultThreads = (): number | undefined =>
   typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches ? 2 : undefined;
 
 /**
- * VieNeu-TTS in a Web Worker. One instance holds one copy of the model (~560 MB of memory
+ * VieNeu-TTS in a Web Worker. One instance holds one copy of the model (~400–550 MB of memory
  * once loaded): create it once and keep it.
  */
 export class VieneuTTS {

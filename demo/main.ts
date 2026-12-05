@@ -10,7 +10,8 @@ const status = $<HTMLParagraphElement>('status');
 const audio = $<HTMLAudioElement>('audio');
 
 const issue = supportIssue();
-if (issue) status.textContent = `Trình duyệt này có thể chạy chậm hoặc thiếu bộ nhớ (${issue}); vẫn thử được.`;
+if (issue === 'missing-api') status.textContent = 'Trình duyệt này thiếu Web Worker hoặc WebAssembly SIMD: không chạy được model.';
+else if (issue === 'too-small') status.textContent = 'Máy báo dưới 2 GB bộ nhớ: có thể không đủ để chạy model; vẫn thử được.';
 
 for (const v of await listVoices()) voice.add(new Option(`${v.name} — ${v.description}`, v.name, false, v.name === DEFAULT_VOICE));
 

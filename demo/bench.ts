@@ -9,6 +9,7 @@
 //   ?cache=name  with ?local: cache them, in Cache API bucket bench-<name>
 //   ?prefill=worker|local   where the prompts are read (default: by the device's memory)
 import { MODEL_FILES, VieneuTTS, supportIssue, type ModelFileName, type SpeechStats } from '../src/index';
+import { RELAXED_SIMD } from '../src/simd';
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const out = $<HTMLPreElement>('out');
@@ -63,7 +64,7 @@ const log = (s: string) => {
   save(saved);
 };
 
-const info = { ua: navigator.userAgent, cores: navigator.hardwareConcurrency, memoryGB: (navigator as { deviceMemory?: number }).deviceMemory, issue: supportIssue(), isolated: crossOriginIsolated };
+const info = { ua: navigator.userAgent, cores: navigator.hardwareConcurrency, memoryGB: (navigator as { deviceMemory?: number }).deviceMemory, issue: supportIssue(), isolated: crossOriginIsolated, relaxedSimd: RELAXED_SIMD };
 
 function addRow(r: Result) {
   const f = r.frameMs as Record<string, number> | undefined;

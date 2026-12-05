@@ -8,8 +8,12 @@
 
 ## Requirements
 
-- **A computer, or (experimentally) a recent phone.** On an iPhone 13 Pro Max (iOS 26.5, Safari) speech is generated ~2.5× faster than it plays (RTF 0.37–0.42 with 2 threads, the default on phones: its two fast cores share the generation, the audio decoding and the reading of prompts), starts playing after ~1.2 s, and the model loads from the cache in ~2 s. Older or smaller phones have not been tried: `supportIssue()` reports `'too-small'` only where the browser says the device has under 4 GB of memory or 4 cores (Chrome on Android reports its memory, Safari on iOS does not). `demo/bench.html` measures a device.
-- **A cross-origin-isolated page**, for WebAssembly threads. Your server sends, for every file of the app:
+- **A browser with WebAssembly SIMD and module workers**: Chrome or Edge 91+, Firefox 114+, Safari 16.4+, on a computer or a phone. `supportIssue()` tells whether this one can run the model.
+- **Memory**: the model takes ~400 MB once loaded with `prefillWorker: false`, ~550 MB with the prompts read in a worker of their own (the default, except where the browser says the device has under 4 GB). Devices that report under 2 GB are turned away (`'too-small'`).
+
+What makes it faster, where available:
+
+- **A cross-origin-isolated page**: the prompts are read on several threads (each chunk's first audio sooner). Without it everything works, on one thread per worker. To isolate the page, your server sends, for every file of the app:
 
   ```
   Cross-Origin-Opener-Policy: same-origin
@@ -17,8 +21,7 @@
   ```
 
   With `require-corp`, every cross-origin resource the page loads must allow it (CORS or `Cross-Origin-Resource-Policy`). The model's own downloads (Hugging Face, GitHub) do.
-
-Tested in Chrome on macOS. Other desktop browsers with WebAssembly threads should work, but have not been tried yet.
+- **Relaxed SIMD** (Chrome 114+, desktop and Android): the int8 products run ~3× faster and the codec's ~1.5×; the browser is detected, nothing to set.
 
 ## Install
 
@@ -84,7 +87,7 @@ await tts.synthesize(text, {
 ### Other exports
 
 - **`listVoices(): Promise<VoiceInfo[]>`** — the 25 preset voices (`{ name, description, gender, region }`), featured ones first. `DEFAULT_VOICE` is `'Hải Đăng'`, VieNeu's default.
-- **`isSupported()`**, **`supportIssue()`** — whether this browser should run the model; the reason if not: `'missing-api'`, `'not-isolated'` or `'too-small'` (under 4 GB of memory or 4 cores). Phones are no longer turned away: `'mobile'` is not returned any more.
+- **`isSupported()`**, **`supportIssue()`** — whether this browser can run the model; the reason if not: `'missing-api'` (no Web Workers or WebAssembly SIMD) or `'too-small'` (the browser reports under 2 GB of memory). Since 0.4.0, pages that are not cross-origin isolated are no longer turned away (`'not-isolated'` is not returned any more), nor devices with few cores. **`hasWasmSimd()`** — the SIMD check alone.
 - **`MODEL_FILES`**, **`DOWNLOAD_SIZE`**, **`CACHE_NAME`**, **`clearCache()`** — the files downloaded (pinned revisions), their total size, and where they are kept.
 - **`toWav(audio, sampleRate): Blob`**, **`toInt16(audio)`** — helpers to play or store the audio.
 
