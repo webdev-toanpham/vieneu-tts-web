@@ -1,6 +1,6 @@
-// Two WebAssembly SIMD kernels, with their data in the module's memory (which JS reads too,
-// so there is one copy). The module is a few hundred bytes, assembled here rather than
-// shipped as a binary.
+// WebAssembly SIMD kernels, with their data in the module's memory (which JS reads too, so
+// there is one copy). The module is a few kilobytes, assembled here rather than shipped as a
+// binary. Among them:
 //
 // - matvec: logits against the tied embedding tables. Every frame reads the whole audio
 //   table (16 × 1024 × 768 floats, 50 MB) to score the 16 codebooks; the JS loop (model.ts
@@ -8,6 +8,9 @@
 // - qgemv: one row times an int8 matrix, int32 sums (i32x4.dot_i16x8_s), for the int8
 //   layers run here rather than in ONNX Runtime (acoustic.ts): 26 GMAC/s on one thread of
 //   an M4, where ONNX Runtime Web's int8 MatMul reaches 9 (16 on two threads).
+// - qgemm: many rows times an int8 matrix (the backbone's prefill), each weight vector read
+//   once for 4 rows: ~29 GMAC/s on one thread of an M4, about ONNX Runtime Web's speed, on
+//   the decode steps' copy of the weights; quant16 quantizes its input.
 
 // ── Assembling the module ─────────────────────────────────────────────────────────────
 
@@ -416,21 +419,173 @@ const siluBody = [
   ...END,
 ];
 
-const fnType = (params: number) => [0x60, ...vec(new Array(params).fill([I32])), ...vec([])];
+// qgemm(x, rows, k, w, n, xs, ws, out, ldo): out[r][j] = f32(Σ_i x[r][i]·w[i][j]) · (xs · ws[j])
+// for rows × n: the prefill's int8 MatMuls, many rows at once. x: rows of k int16 (quantized,
+// zero point taken away), contiguous; w: packed by packInt8 (the decode steps' copy); ws:
+// the n column scales; out rows `ldo` bytes apart. Each weight vector serves 4 rows (rows %
+// 4 == 0: pad with zero rows), 8 columns at a time: 8 int32x4 sums, 15 vectors live (x86 has
+// 16 registers). Columns go by chunks of 64 (64·k bytes of weights, kept in cache while
+// every row reads them). k % 4 == 0, n % 8 == 0.
+const CHUNK = 64;
+const [GX, GROWS, GKK, GW, GNN, GXS, GWS, GOUT, GLDO] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+const [GC0, GCEND, GR, GG, GXP0, GXP1, GXP2, GXP3, GXEND, GWP0, GWP1, GRS, GGS, GOP, GWSP] = [9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23];
+const GACC = [24, 25, 26, 27, 28, 29, 30, 31]; // row rr, columns gg: GACC[rr * 2 + gg]
+const [GW0L, GW0H, GW1L, GW1H, GXA, GXB, GT, GSC0, GSC1] = [32, 33, 34, 35, 36, 37, 38, 39, 40];
+const GXP = [GXP0, GXP1, GXP2, GXP3];
+const qgemmBody = [
+  ...vec([
+    [15, I32],
+    [17, V128],
+  ]),
+  ...get(GKK), ...i32(1), ...SHL, ...set(GRS), // bytes of an x row
+  ...get(GKK), ...i32(2), ...SHL, ...set(GGS), // bytes of a group of 4 columns
+  ...i32(0), ...set(GC0),
+  ...BLOCK,
+  ...LOOP, // chunks of columns
+  ...get(GC0), ...get(GNN), ...GE_U, ...brIf(1),
+  ...get(GC0), ...i32(CHUNK), ...ADD, ...get(GNN), ...get(GC0), ...i32(CHUNK), ...ADD, ...get(GNN), ...LT_U, ...SELECT, ...set(GCEND),
+  ...i32(0), ...set(GR),
+  ...BLOCK,
+  ...LOOP, // 4 rows at a time
+  ...get(GR), ...get(GROWS), ...GE_U, ...brIf(1),
+  ...get(GC0), ...set(GG),
+  ...BLOCK,
+  ...LOOP, // 8 columns at a time
+  ...get(GG), ...get(GCEND), ...GE_U, ...brIf(1),
+  ...GACC.flatMap((a) => [...V128_ZERO, ...set(a)]),
+  ...get(GX), ...get(GR), ...get(GRS), ...MUL, ...ADD, ...set(GXP0),
+  ...get(GXP0), ...get(GRS), ...ADD, ...set(GXP1),
+  ...get(GXP1), ...get(GRS), ...ADD, ...set(GXP2),
+  ...get(GXP2), ...get(GRS), ...ADD, ...set(GXP3),
+  ...get(GXP1), ...set(GXEND),
+  ...get(GW), ...get(GG), ...get(GKK), ...MUL, ...ADD, ...set(GWP0),
+  ...get(GWP0), ...get(GGS), ...ADD, ...set(GWP1),
+  ...LOOP, // 4 of k at a time
+  ...get(GWP0), ...v128Load(0), ...set(GT),
+  ...get(GT), ...EXTEND_LOW, ...set(GW0L), ...get(GT), ...EXTEND_HIGH, ...set(GW0H),
+  ...get(GWP1), ...v128Load(0), ...set(GT),
+  ...get(GT), ...EXTEND_LOW, ...set(GW1L), ...get(GT), ...EXTEND_HIGH, ...set(GW1H),
+  ...GXP.flatMap((xp, rr) => [
+    ...get(xp), ...v128Splat32(0), ...set(GXA),
+    ...get(xp), ...v128Splat32(4), ...set(GXB),
+    ...get(GACC[rr * 2]), ...get(GW0L), ...get(GXA), ...DOT, ...I32X4_ADD, ...get(GW0H), ...get(GXB), ...DOT, ...I32X4_ADD, ...set(GACC[rr * 2]),
+    ...get(GACC[rr * 2 + 1]), ...get(GW1L), ...get(GXA), ...DOT, ...I32X4_ADD, ...get(GW1H), ...get(GXB), ...DOT, ...I32X4_ADD, ...set(GACC[rr * 2 + 1]),
+  ]),
+  ...GXP.flatMap((xp) => [...get(xp), ...i32(8), ...ADD, ...set(xp)]),
+  ...get(GWP0), ...i32(16), ...ADD, ...set(GWP0),
+  ...get(GWP1), ...i32(16), ...ADD, ...set(GWP1),
+  ...get(GXP0), ...get(GXEND), ...LT_U, ...brIf(0),
+  ...END,
+  // scaled back: f32(sum) · (xs · ws[j])
+  ...get(GWS), ...get(GG), ...i32(2), ...SHL, ...ADD, ...set(GWSP),
+  ...get(GXS), ...F32X4_SPLAT, ...get(GWSP), ...v128Load(0), ...F32X4_MUL, ...set(GSC0),
+  ...get(GXS), ...F32X4_SPLAT, ...get(GWSP), ...v128Load(16), ...F32X4_MUL, ...set(GSC1),
+  ...get(GOUT), ...get(GR), ...get(GLDO), ...MUL, ...ADD, ...get(GG), ...i32(2), ...SHL, ...ADD, ...set(GOP),
+  ...[0, 1, 2, 3].flatMap((rr) => [
+    ...get(GOP), ...get(GACC[rr * 2]), ...F32X4_CONVERT, ...get(GSC0), ...F32X4_MUL, ...v128Store(0),
+    ...get(GOP), ...get(GACC[rr * 2 + 1]), ...F32X4_CONVERT, ...get(GSC1), ...F32X4_MUL, ...v128Store(16),
+    ...get(GOP), ...get(GLDO), ...ADD, ...set(GOP),
+  ]),
+  ...get(GG), ...i32(8), ...ADD, ...set(GG),
+  ...br(0),
+  ...END,
+  ...END,
+  ...get(GR), ...i32(4), ...ADD, ...set(GR),
+  ...br(0),
+  ...END,
+  ...END,
+  ...get(GC0), ...i32(CHUNK), ...ADD, ...set(GC0),
+  ...br(0),
+  ...END,
+  ...END,
+  ...END,
+];
 
-/** The module: imports its memory (env.memory), exports matvec, qgemv, sgemm, softmax, gelu, qlinear, silu_mul. */
-export const MATVEC_WASM = Uint8Array.from([
+// quant16(x, count, q) → scale: DynamicQuantizeLinear of `count` floats (count % 8 == 0), as
+// qlinear does it, the values written minus their zero point as int16 (qgemm's x).
+const NARROW_I32_S = simd(0x85); // i16x8.narrow_i32x4_s
+const [UX, UCOUNT, UQ, UP, UEND, UQP] = [0, 1, 2, 3, 4, 5];
+const [UMIN, UMAX, USCALE, UZP] = [6, 7, 8, 9];
+const [UVA, UVB, UVS, UVZ] = [10, 11, 12, 13];
+const quantize4 = (offset: number) => [
+  ...get(UP), ...v128Load(offset), ...get(UVS), ...F32X4_DIV, ...F32X4_NEAREST, ...get(UVZ), ...F32X4_ADD,
+  ...V128_ZERO, ...F32X4_MAX, ...fconst(255), ...F32X4_MIN, ...get(UVZ), ...F32X4_SUB, ...I32X4_TRUNC,
+];
+const quant16Body = [
+  ...vec([
+    [3, I32],
+    [4, F32],
+    [4, V128],
+  ]),
+  ...V128_ZERO, ...set(UVA), ...V128_ZERO, ...set(UVB),
+  ...get(UX), ...set(UP),
+  ...get(UX), ...get(UCOUNT), ...i32(2), ...SHL, ...ADD, ...set(UEND),
+  ...BLOCK,
+  ...LOOP,
+  ...get(UP), ...get(UEND), ...GE_U, ...brIf(1),
+  ...get(UVA), ...get(UP), ...v128Load(0), ...F32X4_MIN, ...set(UVA),
+  ...get(UVB), ...get(UP), ...v128Load(0), ...F32X4_MAX, ...set(UVB),
+  ...get(UP), ...i32(16), ...ADD, ...set(UP),
+  ...br(0),
+  ...END,
+  ...END,
+  ...get(UVA), ...lane(0), ...get(UVA), ...lane(1), ...F32_MIN, ...get(UVA), ...lane(2), ...get(UVA), ...lane(3), ...F32_MIN, ...F32_MIN, ...set(UMIN),
+  ...get(UVB), ...lane(0), ...get(UVB), ...lane(1), ...F32_MAX, ...get(UVB), ...lane(2), ...get(UVB), ...lane(3), ...F32_MAX, ...F32_MAX, ...set(UMAX),
+  ...f32c(1), ...get(UMAX), ...get(UMIN), ...F32_SUB, ...f32c(255), ...F32_DIV, ...get(UMAX), ...get(UMIN), ...F32_EQ, ...SELECT, ...set(USCALE),
+  ...f32c(0), ...get(UMIN), ...get(USCALE), ...F32_DIV, ...F32_SUB, ...f32c(0), ...F32_MAX, ...f32c(255), ...F32_MIN, ...F32_NEAREST, ...set(UZP),
+  ...get(USCALE), ...F32X4_SPLAT, ...set(UVS),
+  ...get(UZP), ...F32X4_SPLAT, ...set(UVZ),
+  ...get(UX), ...set(UP),
+  ...get(UQ), ...set(UQP),
+  ...BLOCK,
+  ...LOOP,
+  ...get(UP), ...get(UEND), ...GE_U, ...brIf(1),
+  ...get(UQP), ...quantize4(0), ...quantize4(16), ...NARROW_I32_S, ...v128Store(0),
+  ...get(UP), ...i32(32), ...ADD, ...set(UP),
+  ...get(UQP), ...i32(16), ...ADD, ...set(UQP),
+  ...br(0),
+  ...END,
+  ...END,
+  ...get(USCALE),
+  ...END,
+];
+
+const fnType = (params: number) => [0x60, ...vec(new Array(params).fill([I32])), ...vec([])];
+const sig = (params: number[], results: number[]) => [0x60, ...vec(params.map((t) => [t])), ...vec(results.map((t) => [t]))];
+
+/**
+ * The module: imports its memory (env.memory; shared, for threads: pool.ts), exports matvec,
+ * qgemv, sgemm, softmax, gelu, qlinear, silu_mul, qgemm, quant16.
+ */
+const moduleBytes = (shared: boolean) => Uint8Array.from([
   ...[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
   // types by their number of i32 parameters
-  ...section(1, vec([fnType(5), fnType(6), fnType(9), fnType(4), fnType(2), fnType(3)])),
-  ...section(2, vec([[...str('env'), ...str('memory'), 0x02, 0x00, 1]])), // import memory, min 1 page
-  ...section(3, vec([[1], [0], [2], [3], [4], [2], [5]])), // matvec, qgemv, sgemm, softmax, gelu, qlinear, silu_mul
-  ...section(7, vec(['matvec', 'qgemv', 'sgemm', 'softmax', 'gelu', 'qlinear', 'silu_mul'].map((name, i) => [...str(name), 0x00, i]))),
+  ...section(1, vec([fnType(5), fnType(6), fnType(9), fnType(4), fnType(2), fnType(3), sig([I32, I32, I32, I32, I32, F32, I32, I32, I32], []), sig([I32, I32, I32], [F32])])),
+  // import memory: min 1 page; shared, up to 4 GB (any shared memory of that size or less)
+  ...section(2, vec([[...str('env'), ...str('memory'), 0x02, ...(shared ? [0x03, 1, ...uleb(65536)] : [0x00, 1])]])),
+  ...section(3, vec([[1], [0], [2], [3], [4], [2], [5], [6], [7]])), // matvec, qgemv, sgemm, softmax, gelu, qlinear, silu_mul, qgemm, quant16
+  ...section(7, vec(['matvec', 'qgemv', 'sgemm', 'softmax', 'gelu', 'qlinear', 'silu_mul', 'qgemm', 'quant16'].map((name, i) => [...str(name), 0x00, i]))),
   ...section(
     10,
-    vec([matvecBody, qgemvBody, sgemmBody, softmaxBody, geluBody, qlinearBody, siluBody].map((b) => [...uleb(b.length), ...b])),
+    vec([matvecBody, qgemvBody, sgemmBody, softmaxBody, geluBody, qlinearBody, siluBody, qgemmBody, quant16Body].map((b) => [...uleb(b.length), ...b])),
   ),
 ]);
+
+const compiled: Partial<Record<'plain' | 'shared', WebAssembly.Module>> = {};
+
+/** The kernels' module, compiled once: for a shared memory or not. */
+export function simdModule(shared = false): WebAssembly.Module {
+  return (compiled[shared ? 'shared' : 'plain'] ??= new WebAssembly.Module(moduleBytes(shared)));
+}
+
+/** The kernel qgemm, on an instance of the module over `memory` (helper threads: pool.ts). */
+export type Qgemm = (x: number, rows: number, k: number, w: number, n: number, xs: number, ws: number, out: number, ldo: number) => void;
+
+/** What runs qgemm on several threads (pool.ts Pool): the same arguments, split by columns. */
+export interface QgemmRunner {
+  readonly threads: number;
+  qgemm: Qgemm;
+}
 
 // ── The tables in WebAssembly memory ──────────────────────────────────────────────────
 
@@ -445,6 +600,8 @@ export interface ArenaScratch {
   /** Most qgemv rows (k) and columns (n). */
   maxK?: number;
   maxN?: number;
+  /** A shared memory, which helper threads can work on too (pool.ts; needs cross-origin isolation). */
+  shared?: boolean;
 }
 
 /**
@@ -452,7 +609,8 @@ export interface ArenaScratch {
  * grows, so the arrays stay valid.
  */
 export class SimdArena {
-  private readonly memory: WebAssembly.Memory;
+  readonly memory: WebAssembly.Memory;
+  private threads: QgemmRunner | null = null;
   private readonly runMatvec: (table: number, rows: number, h: number, vec: number, out: number, stride: number) => void;
   private readonly runQgemv: (x: number, w: number, out: number, k: number, blocks: number) => void;
   private readonly runSgemm: (a: number, b: number, c: number, m: number, k: number, n: number, lda: number, ldb: number, ldc: number) => void;
@@ -460,6 +618,8 @@ export class SimdArena {
   private readonly runGelu: (p: number, n: number) => void;
   private readonly runQlinear: (x: number, rows: number, k: number, w: number, n: number, ws: number, out: number, pairs: number, acc: number) => void;
   private readonly runSilu: (src: number, n: number, dst: number) => void;
+  private readonly runQgemm: (x: number, rows: number, k: number, w: number, n: number, xs: number, ws: number, out: number, ldo: number) => void;
+  private readonly runQuant16: (x: number, count: number, q: number) => number;
   private at = 0;
   private readonly end: number;
   private readonly vec: Float32Array;
@@ -468,12 +628,12 @@ export class SimdArena {
   private readonly qOut: Int32Array;
 
   /** Room for `bytes` of arrays (each aligned to 16 bytes: count 16 more each), plus scratch. */
-  constructor(bytes: number, { h = 0, maxRows = 0, maxK = 0, maxN = 0 }: ArenaScratch = {}) {
+  constructor(bytes: number, { h = 0, maxRows = 0, maxK = 0, maxN = 0, shared = false }: ArenaScratch = {}) {
     if (h % 16) throw new Error('simd: h must be a multiple of 16');
     this.end = bytes + (h + maxRows + maxN) * 4 + maxK * 8 + 4 * 16; // + room to align the scratch arrays
     const pages = Math.ceil(this.end / PAGE);
-    this.memory = new WebAssembly.Memory({ initial: pages, maximum: pages }); // never grows
-    const instance = new WebAssembly.Instance(new WebAssembly.Module(MATVEC_WASM), { env: { memory: this.memory } });
+    this.memory = new WebAssembly.Memory({ initial: pages, maximum: pages, shared }); // never grows
+    const instance = new WebAssembly.Instance(simdModule(shared), { env: { memory: this.memory } });
     this.runMatvec = instance.exports.matvec as SimdArena['runMatvec'];
     this.runQgemv = instance.exports.qgemv as SimdArena['runQgemv'];
     this.runSgemm = instance.exports.sgemm as SimdArena['runSgemm'];
@@ -481,31 +641,35 @@ export class SimdArena {
     this.runGelu = instance.exports.gelu as SimdArena['runGelu'];
     this.runQlinear = instance.exports.qlinear as SimdArena['runQlinear'];
     this.runSilu = instance.exports.silu_mul as SimdArena['runSilu'];
+    this.runQgemm = instance.exports.qgemm as SimdArena['runQgemm'];
+    this.runQuant16 = instance.exports.quant16 as SimdArena['runQuant16'];
     this.vec = this.alloc(h);
     this.out = this.alloc(maxRows);
-    const x = this.bytes(maxK * 8);
-    this.xPairs = new Int16Array(x, x.offset, maxK * 4);
-    const q = this.bytes(maxN * 4);
-    this.qOut = new Int32Array(q, q.offset, maxN);
+    this.xPairs = new Int16Array(this.memory.buffer, this.bytes(maxK * 8), maxK * 4);
+    this.qOut = new Int32Array(this.memory.buffer, this.bytes(maxN * 4), maxN);
   }
 
-  private bytes(length: number): ArrayBuffer & { offset: number } {
+  /** The offset of `length` bytes of the memory, 16-aligned. */
+  private bytes(length: number): number {
     const at = Math.ceil(this.at / 16) * 16;
     if (at + length > this.end) throw new Error('simd: arena full');
     this.at = at + length;
-    return Object.assign(this.memory.buffer, { offset: at });
+    return at;
   }
 
   /** A zeroed array of `length` floats in the arena. */
   alloc(length: number): Float32Array {
-    const b = this.bytes(length * 4);
-    return new Float32Array(b, b.offset, length);
+    return new Float32Array(this.memory.buffer, this.bytes(length * 4), length);
+  }
+
+  /** A zeroed array of `length` int16 in the arena. */
+  allocInt16(length: number): Int16Array {
+    return new Int16Array(this.memory.buffer, this.bytes(length * 2), length);
   }
 
   /** A zeroed array of `length` int8 in the arena. */
   allocInt8(length: number): Int8Array {
-    const b = this.bytes(length);
-    return new Int8Array(b, b.offset, length);
+    return new Int8Array(this.memory.buffer, this.bytes(length), length);
   }
 
   /**
@@ -583,6 +747,37 @@ export class SimdArena {
     if (L.w.buffer !== this.memory.buffer) throw new Error('simd: weights outside the arena');
     if (L.k % 4 || L.n % 16 || L.k * 4 > this.xPairs.length || L.n > this.qOut.length) throw new Error('simd: qlinear sizes');
     this.runQlinear(x.byteOffset, rows, L.k, L.w.byteOffset, L.n, L.scale.byteOffset, out.byteOffset, this.xPairs.byteOffset, this.qOut.byteOffset);
+  }
+
+  /**
+   * DynamicQuantizeLinear of `count` floats of `x` (count % 8 == 0) into `q`, minus their zero
+   * point (as quantize in layers.ts); returns the scale. Both in this arena.
+   */
+  quant16(x: Float32Array, count: number, q: Int16Array): number {
+    this.own(x);
+    if (q.buffer !== this.memory.buffer) throw new Error('simd: array outside the arena');
+    if (count % 8 || count > x.length || count > q.length) throw new Error('simd: quant16 sizes');
+    return this.runQuant16(x.byteOffset, count, q.byteOffset);
+  }
+
+  /**
+   * out (rows × n, rows `ldo` floats apart) = x · w, scaled back: x rows × k int16 (quant16's,
+   * scale `xs`), `L` packed by packInt8 with its column scales; as qlinear, for many rows at
+   * once. rows % 4 == 0 (zero rows for padding), k % 4 == 0, n % 8 == 0.
+   */
+  qgemm(x: Int16Array, rows: number, L: { k: number; n: number; w: Int8Array; scale: Float32Array }, xs: number, out: Float32Array, ldo = L.n): void {
+    this.own(out, L.scale);
+    if (x.buffer !== this.memory.buffer || L.w.buffer !== this.memory.buffer) throw new Error('simd: array outside the arena');
+    if (rows % 4 || L.k % 4 || L.n % 8 || x.length < rows * L.k || out.length < (rows - 1) * ldo + L.n) throw new Error('simd: qgemm sizes');
+    if (!rows) return;
+    // On the helper threads too when there is work enough for each (a few columns' chunks).
+    const run = this.threads && L.n >= 128 * this.threads.threads ? this.threads.qgemm : this.runQgemm;
+    run(x.byteOffset, rows, L.k, L.w.byteOffset, L.n, xs, L.scale.byteOffset, out.byteOffset, ldo * 4);
+  }
+
+  /** qgemm on several threads from now on (a pool over this arena's memory, which must be shared). */
+  useThreads(runner: QgemmRunner | null): void {
+    this.threads = runner;
   }
 
   /** dst[j] = silu(src[j]) · src[n + j] for j < n (n % 4 == 0). */

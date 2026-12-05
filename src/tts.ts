@@ -6,18 +6,20 @@ import { DEFAULT_VOICE } from './voices';
 import { joinAudio } from './wav';
 
 export interface VieneuOptions {
-  /**
-   * Where ONNX Runtime's WebAssembly files are: a URL prefix, or `{ mjs, wasm }` with the URL
-   * of `ort-wasm-simd-threaded.mjs` and `.wasm`. Default: next to onnxruntime-web, as your
-   * bundler resolves it. Set it when that fails (e.g. Vite's dev server; see the README).
-   */
+  /** @deprecated Ignored: ONNX Runtime is no longer used (since 0.4.0). */
   ortWasmPaths?: OrtWasmPaths;
   /**
-   * ONNX Runtime's threads, for reading the prompts; the frames are generated on one thread
-   * and the audio decoded on another either way. Default: up to 4 on a computer, 2 on a phone
-   * or tablet (an iPhone has two fast cores); 1 when the page is not cross-origin isolated.
+   * Threads reading the prompts (their int8 matrix products); the frames are generated on one
+   * thread and the audio decoded on another either way. Default: up to 4 on a computer, 2 on
+   * a phone or tablet (an iPhone has two fast cores); 1 when the page is not cross-origin isolated.
    */
   threads?: number;
+  /**
+   * Read each chunk's prompt in a worker of its own, during the chunk before (true), or in
+   * the model's worker, between chunks (false: ~130 MB less memory). Default: in a worker of
+   * its own unless the browser says the device has under 4 GB of memory.
+   */
+  prefillWorker?: boolean;
   /** Other URLs for the model files (copies of the same files, e.g. on your own server). */
   files?: Partial<Record<ModelFileName, string>>;
   /** Cache API bucket the downloads are kept in; `null` downloads them every time. */
@@ -126,8 +128,8 @@ export class VieneuTTS {
       e.preventDefault();
       this.reset(new Error(e.message || 'VieNeu worker failed'));
     };
-    const { ortWasmPaths, threads = defaultThreads(), files, cacheName = CACHE_NAME } = this.options;
-    this.post(worker, { type: 'init', config: { ortWasmPaths, threads, files, cacheName } });
+    const { threads = defaultThreads(), prefillWorker, files, cacheName = CACHE_NAME } = this.options;
+    this.post(worker, { type: 'init', config: { threads, prefillWorker, files, cacheName } });
     this.worker = worker;
     return worker;
   }

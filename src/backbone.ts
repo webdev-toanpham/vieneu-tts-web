@@ -1,21 +1,19 @@
-// The backbone's decode step run here rather than in ONNX Runtime: one token through the 12
-// layers, once a frame. ONNX Runtime still reads the prompt (prefill, many tokens at once);
-// its key/value cache comes over here, and the steps go on from it. One thread does what
-// ONNX Runtime did on two, leaving the other core free (simd.ts qgemv: ~3× ONNX Runtime's
-// int8 MatMul per thread), and the cache stays in place rather than being copied out and
-// back in at every step.
+// The backbone run here rather than in ONNX Runtime: the prompt at once (prefill), then one
+// token through the 12 layers once a frame (step), with the key/value cache in place. One
+// copy of the int8 weights, packed for the kernels (simd.ts): the steps multiply one row by
+// them (qgemv), the prefill many rows at once (qgemm, each weight read once for 4 rows).
 //
-// The same computation as vieneu_decode_step.onnx (Qwen3-style layers; layers.ts for the
-// pieces), for each layer:
+// The same computation as vieneu_prefill.onnx and vieneu_decode_step.onnx (Qwen3-style
+// layers; layers.ts for the pieces), for each layer:
 //   h = RMSNorm(x); q (12 × 64), k, v (4 × 64) = int8(h) · Wq, Wk, Wv
 //   q, k: RMSNorm per head, then rotary embedding (rotate-half; the graph's frequencies)
-//   attention: query head i reads key/value head i / 3; scores / √64, softmax
+//   attention: query head i reads key/value head i / 3; scores / √64 (causal), softmax
 //   x += int8(attn) · Wo;  h = RMSNorm(x);  x += int8(silu(int8(h) · Wgate) · (int8(h) · Wup)) · Wdown
-// then out = RMSNorm(x).
+// then out = RMSNorm(x). int8(…) quantizes the whole input at once (all of the prompt's rows).
 
 import { f, floats, int8Linear, int8s, packLinear, rmsNorm, type Int8Weights, type Linear } from './layers';
 import { readNodes, readTensors, type OnnxTensor } from './onnx';
-import { SimdArena } from './simd';
+import { SimdArena, type QgemmRunner } from './simd';
 
 export interface BackboneShape {
   layers: number;
@@ -24,7 +22,43 @@ export interface BackboneShape {
   headDim: number;
   /** Most positions (prompt + frames) the cache holds. */
   maxPositions: number;
+  /**
+   * Most prompt rows the prefill reads at once (longer prompts go in pieces, each attending
+   * to the ones before): its working memory, ~36 KB a row. 0: no prefill here (start() takes
+   * a cache read elsewhere). Default 512.
+   */
+  prefillRows?: number;
+  /** Weights in a shared memory, for the prefill's helper threads (useThreads; pool.ts). */
+  shared?: boolean;
 }
+
+/** The prefill's working arrays (BackboneDecoder.prefill), for `rows` rows at once. */
+interface PrefillScratch {
+  rows: number;
+  /** The residual stream, then each step's input and output: rows × H. */
+  x: Float32Array;
+  h: Float32Array;
+  attn: Float32Array;
+  /** rows × (q | k | v) */
+  qkv: Float32Array;
+  /** silu(gate) · up: rows × ff */
+  m: Float32Array;
+  /** gate | up, GU_ROWS rows at a time */
+  gu: Float32Array;
+  /** The quantized input of an int8 MatMul: rows × max(H, ff) */
+  q16: Int16Array;
+  /** One head's scores: rows × positions (rounded up to 16). */
+  scores: Float32Array;
+  /** One key/value head's keys (· s), transposed: headDim × positions; its values: positions × headDim. */
+  keysT: Float32Array;
+  values: Float32Array;
+}
+
+/** Rows of gate | up computed at once (rows × 2·ff floats), before silu · up. */
+const GU_ROWS = 32;
+/** Floats of a PrefillScratch for `rows` rows, plus the arrays' alignment. */
+const prefillFloats = (rows: number, H: number, qkv: number, ff: number, cap16: number, headDim: number) =>
+  rows * (3 * H + qkv + ff + Math.max(H, ff) / 2 + cap16) + GU_ROWS * 2 * ff + 2 * headDim * cap16 + 10 * 4;
 
 interface Layer {
   inNorm: Float32Array;
@@ -59,6 +93,7 @@ export class BackboneDecoder {
   private readonly cos: Float32Array;
   private readonly sin: Float32Array;
   private readonly cap: number;
+  private readonly pre: PrefillScratch | null;
 
   private constructor(
     private readonly arena: SimdArena,
@@ -83,6 +118,24 @@ export class BackboneDecoder {
     this.head = new Float32Array(headDim);
     this.cos = new Float32Array(headDim);
     this.sin = new Float32Array(headDim);
+    const rows = roundUp4(shape.prefillRows ?? 512);
+    const qkvN = (heads + 2 * kvHeads) * headDim;
+    const cap16 = roundUp16(this.cap);
+    this.pre = rows
+      ? {
+          rows,
+          x: arena.alloc(rows * this.H),
+          h: arena.alloc(rows * this.H),
+          attn: arena.alloc(rows * this.H),
+          qkv: arena.alloc(rows * qkvN),
+          m: arena.alloc(rows * ff),
+          gu: arena.alloc(GU_ROWS * 2 * ff),
+          q16: arena.allocInt16(rows * Math.max(this.H, ff)),
+          scores: arena.alloc(rows * cap16),
+          keysT: arena.alloc(headDim * cap16),
+          values: arena.alloc(cap16 * headDim),
+        }
+      : null;
   }
 
   /**
@@ -128,11 +181,14 @@ export class BackboneDecoder {
     const H = heads * headDim;
     const scaleFloats = weights.reduce((n, w) => n + Object.values(w).reduce((s, m) => s + m.n + 4, 0), 0);
     const scratchFloats = 4 * heads * headDim + (heads + 2 * kvHeads) * headDim + 3 * weights[0].gate.n + roundUp16(maxPositions) + 64;
-    const arena = new SimdArena(weightBytes + (cacheFloats + scaleFloats + scratchFloats) * 4 + 2 * L * 16 + 16 * 16, {
+    const qkvN = (heads + 2 * kvHeads) * headDim;
+    const preFloats = prefillFloats(roundUp4(shape.prefillRows ?? 512), H, qkvN, ff, roundUp16(maxPositions), headDim);
+    const arena = new SimdArena(weightBytes + (cacheFloats + scaleFloats + scratchFloats + preFloats) * 4 + 2 * L * 16 + 16 * 16, {
       h: Math.max(roundUp16(maxPositions), headDim),
       maxRows: Math.max(maxPositions, headDim),
       maxK: Math.max(H, ff),
       maxN: Math.max(heads * headDim + 2 * kvHeads * headDim, 2 * ff),
+      shared: shape.shared,
     });
     const layers = weights.map((w, i): Layer => ({
       inNorm: floats(get(`c.layers.${i}.input_layernorm.weight`)),
@@ -150,6 +206,16 @@ export class BackboneDecoder {
     const inv = [...tensors.values()].filter((t) => t.dims.join() === `1,1,${headDim / 2}` && t.type === 1);
     if (inv.length !== 1) throw new Error('backbone: rotary frequencies not found');
     return new BackboneDecoder(arena, shape, layers, floats(get('c.norm.weight')), floats(inv[0]));
+  }
+
+  /** The memory of the weights and the cache (shared if loaded so: a pool's helpers work on it). */
+  get memory(): WebAssembly.Memory {
+    return this.arena.memory;
+  }
+
+  /** The prefill's int8 products on several threads (a pool over `memory`), or on this one (null). */
+  useThreads(runner: QgemmRunner | null): void {
+    this.arena.useThreads(runner);
   }
 
   /** Positions in the cache: the next step's position. */
@@ -175,6 +241,154 @@ export class BackboneDecoder {
     this.length = length;
   }
 
+  /**
+   * The cache's first `length` positions, as start() takes them: for each layer, keys and
+   * values [kvHeads][length][headDim] (each array its own buffer, to hand over).
+   */
+  exportCache(length = this.length): { keys: Float32Array[]; values: Float32Array[] } {
+    const { kvHeads, headDim } = this.shape;
+    const cap = this.cap;
+    const keys: Float32Array[] = [];
+    const values: Float32Array[] = [];
+    for (const layer of this.layers) {
+      const k = new Float32Array(kvHeads * length * headDim);
+      const v = new Float32Array(kvHeads * length * headDim);
+      for (let kv = 0; kv < kvHeads; kv++) {
+        k.set(layer.keys.subarray(kv * cap * headDim, (kv * cap + length) * headDim), kv * length * headDim);
+        for (let d = 0; d < headDim; d++) {
+          const src = (kv * headDim + d) * cap;
+          for (let p = 0; p < length; p++) v[(kv * length + p) * headDim + d] = layer.values[src + p];
+        }
+      }
+      keys.push(k);
+      values.push(v);
+    }
+    return { keys, values };
+  }
+
+  /** cos and sin of position `pos`'s rotary angles, as the graphs compute them. */
+  private angles(pos: number): void {
+    const half = this.shape.headDim / 2;
+    for (let d = 0; d < half; d++) {
+      const angle = f(pos * this.invFreq[d]);
+      this.cos[d] = this.cos[d + half] = f(Math.cos(angle));
+      this.sin[d] = this.sin[d + half] = f(Math.sin(angle));
+    }
+  }
+
+  /**
+   * Reads a prompt: `length` rows of embeddings (length × H floats) from position 0, into the
+   * cache; returns the hidden state of its last position (H floats, a new array), from where
+   * step() goes on. As vieneu_prefill.onnx, when the prompt fits `prefillRows`.
+   */
+  prefill(embeds: Float32Array, length: number): Float32Array {
+    const steps = this.prefillSteps(embeds, length);
+    for (;;) {
+      const r = steps.next();
+      if (r.done) return r.value;
+    }
+  }
+
+  /** prefill(), a layer at a time: the caller can do something else in between (yields). */
+  *prefillSteps(embeds: Float32Array, length: number): Generator<void, Float32Array> {
+    const pre = this.pre;
+    if (!pre) throw new Error('backbone: no prefill here (prefillRows: 0)');
+    if (length < 1 || length > this.cap) throw new Error('backbone: prompt too long');
+    if (embeds.length < length * this.H) throw new Error('backbone: embeddings too short');
+    this.length = 0;
+    for (let start = 0; start < length; start += pre.rows) {
+      const rows = Math.min(pre.rows, length - start);
+      yield* this.prefillPiece(pre, embeds, start, rows);
+    }
+    const out = new Float32Array(this.H);
+    rmsNorm(pre.x, ((length - 1) % pre.rows) * this.H, this.H, this.finalNorm, out, 0);
+    return out;
+  }
+
+  /** Prompt rows [start, start + T) through the layers, attending to the positions before too. */
+  private *prefillPiece(pre: PrefillScratch, embeds: Float32Array, start: number, T: number): Generator<void> {
+    const { heads, kvHeads, headDim } = this.shape;
+    const { H, arena, cap } = this;
+    const T4 = roundUp4(T);
+    const seen = start + T; // positions attended to
+    const width = roundUp16(seen);
+    const qkvN = (heads + 2 * kvHeads) * headDim;
+    const kAt = heads * headDim;
+    const vAt = kAt + kvHeads * headDim;
+    const group = heads / kvHeads;
+    const ff = this.layers[0].down.k;
+    const s = f(Math.sqrt(f(1 / f(Math.sqrt(headDim)))));
+    const { x, h, attn, qkv, m, gu, q16, scores, keysT, values } = pre;
+    x.set(embeds.subarray(start * H, seen * H));
+    x.fill(0, T * H, T4 * H); // padding rows: zero, and kept out of the quantization
+    const rmsRows = (src: Float32Array, w: Float32Array, dst: Float32Array) => {
+      for (let t = 0; t < T; t++) rmsNorm(src, t * H, H, w, dst, t * H);
+    };
+    /** int8(src) (T rows of k) · L into dst, all rows quantized together. */
+    const linear = (src: Float32Array, L: Linear, dst: Float32Array, ldo = L.n) => {
+      const xs = arena.quant16(src, T * L.k, q16);
+      q16.fill(0, T * L.k, T4 * L.k);
+      arena.qgemm(q16, T4, L, xs, dst, ldo);
+    };
+    const add = (dst: Float32Array, src: Float32Array) => {
+      for (let i = 0, n = T * H; i < n; i++) dst[i] = f(dst[i] + src[i]);
+    };
+
+    for (const layer of this.layers) {
+      rmsRows(x, layer.inNorm, h);
+      linear(h, layer.qkv, qkv);
+      // q, k: norm and rotary per head; k and v into the cache; q · s (the graph scales q and k)
+      for (let t = 0; t < T; t++) {
+        const pos = start + t;
+        this.angles(pos);
+        const row = t * qkvN;
+        for (let i = 0; i < heads; i++) {
+          const at = row + i * headDim;
+          rmsNorm(qkv, at, headDim, layer.qNorm, qkv, at);
+          this.rotate(qkv, at);
+          for (let d = 0; d < headDim; d++) qkv[at + d] = f(qkv[at + d] * s);
+        }
+        for (let kv = 0; kv < kvHeads; kv++) {
+          const k = row + kAt + kv * headDim;
+          rmsNorm(qkv, k, headDim, layer.kNorm, qkv, k);
+          this.rotate(qkv, k);
+          layer.keys.set(qkv.subarray(k, k + headDim), (kv * cap + pos) * headDim);
+          const v = row + vAt + kv * headDim;
+          for (let d = 0; d < headDim; d++) layer.values[(kv * headDim + d) * cap + pos] = qkv[v + d];
+        }
+      }
+      // attention, a key/value head at a time: its keys (· s) transposed and its values as rows
+      for (let kv = 0; kv < kvHeads; kv++) {
+        const keys = layer.keys.subarray(kv * cap * headDim);
+        for (let p = 0; p < seen; p++) for (let d = 0; d < headDim; d++) keysT[d * width + p] = f(keys[p * headDim + d] * s);
+        const vals = layer.values.subarray(kv * headDim * cap);
+        for (let d = 0; d < headDim; d++) for (let p = 0; p < seen; p++) values[p * headDim + d] = vals[d * cap + p];
+        values.fill(0, seen * headDim, width * headDim);
+        for (let i = kv * group; i < (kv + 1) * group; i++) {
+          arena.sgemm(T4, headDim, width, qkv.subarray(i * headDim), qkvN, keysT, width, scores, width);
+          for (let t = 0; t < T4; t++) scores.fill(-Infinity, t * width + Math.min(start + t + 1, width), (t + 1) * width); // causal
+          arena.softmax(scores, T4, width, width);
+          arena.sgemm(T4, width, headDim, scores, width, values, headDim, attn.subarray(i * headDim), H);
+        }
+      }
+      linear(attn, layer.o, h);
+      add(x, h);
+
+      rmsRows(x, layer.postNorm, h);
+      const xs = arena.quant16(h, T * H, q16);
+      q16.fill(0, T * H, T4 * H);
+      for (let r = 0; r < T4; r += GU_ROWS) {
+        const n = Math.min(GU_ROWS, T4 - r);
+        arena.qgemm(q16.subarray(r * H), n, layer.gu, xs, gu);
+        for (let t = 0; t < n; t++) arena.siluMul(gu.subarray(t * 2 * ff), ff, m.subarray((r + t) * ff));
+      }
+      linear(m, layer.down, h);
+      add(x, h);
+      yield;
+    }
+    this.length = seen;
+  }
+
   /** Query or key head at `at` in `v`: rotary embedding of the current position, in place. */
   private rotate(v: Float32Array, at: number): void {
     const half = this.shape.headDim / 2;
@@ -192,12 +406,7 @@ export class BackboneDecoder {
     const { H, x, h, qkv, attn, gu, m, arena, cap } = this;
     const pos = this.length;
     if (pos >= cap) throw new Error('backbone: cache full');
-    const half = headDim / 2;
-    for (let d = 0; d < half; d++) {
-      const angle = f(pos * this.invFreq[d]);
-      this.cos[d] = this.cos[d + half] = f(Math.cos(angle));
-      this.sin[d] = this.sin[d + half] = f(Math.sin(angle));
-    }
+    this.angles(pos);
     // softmax(q·Kᵀ / √d): (q·s)·(k·s) in the graph, s = √(1/√d)
     const s = f(Math.sqrt(f(1 / f(Math.sqrt(headDim)))));
     const seen = pos + 1;
@@ -246,3 +455,4 @@ export class BackboneDecoder {
 }
 
 const roundUp16 = (n: number) => Math.ceil(n / 16) * 16;
+const roundUp4 = (n: number) => Math.ceil(n / 4) * 4;

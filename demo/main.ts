@@ -1,7 +1,3 @@
-// Vite's dev server pre-bundles onnxruntime-web away from its .wasm files, so the demo
-// passes their URLs (see "Bundlers" in the README).
-import ortMjs from 'onnxruntime-web/ort-wasm-simd-threaded.mjs?url';
-import ortWasm from 'onnxruntime-web/ort-wasm-simd-threaded.wasm?url';
 import { DEFAULT_VOICE, VieneuTTS, listVoices, supportIssue, toWav } from '../src/index';
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -22,7 +18,6 @@ for (const v of await listVoices()) voice.add(new Option(`${v.name} — ${v.desc
 const threads = Number(new URLSearchParams(location.search).get('threads')) || undefined;
 
 const tts = new VieneuTTS({
-  ortWasmPaths: { mjs: ortMjs, wasm: ortWasm },
   threads,
   onProgress: ({ loaded, total }) => {
     progress.hidden = loaded >= total;

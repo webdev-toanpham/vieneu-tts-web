@@ -7,8 +7,7 @@
 //   ?threads=2&length=medium   preselect      &run   run once on load
 //   ?local       model files from /models/ (copies in demo/public/models/), not cached
 //   ?cache=name  with ?local: cache them, in Cache API bucket bench-<name>
-import ortMjs from 'onnxruntime-web/ort-wasm-simd-threaded.mjs?url';
-import ortWasm from 'onnxruntime-web/ort-wasm-simd-threaded.wasm?url';
+//   ?prefill=worker|local   where the prompts are read (default: by the device's memory)
 import { MODEL_FILES, VieneuTTS, supportIssue, type ModelFileName, type SpeechStats } from '../src/index';
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -106,8 +105,8 @@ async function bench(config: Config): Promise<Result> {
     : undefined;
   log(`— threads ${config.threads}, ${config.length} text`);
   const tts = new VieneuTTS({
-    ortWasmPaths: { mjs: ortMjs, wasm: ortWasm },
     threads,
+    prefillWorker: params.has('prefill') ? params.get('prefill') === 'worker' : undefined,
     files,
     cacheName: files && !params.has('cache') ? null : files ? `bench-${params.get('cache')}` : undefined,
     onProgress: ({ loaded, total }) => (run.textContent = `Đang tải ${Math.floor((loaded / total) * 100)}%`),

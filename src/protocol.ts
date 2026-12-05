@@ -2,12 +2,13 @@
 
 import type { ModelFileName } from './files';
 
-/** Where ONNX Runtime finds its WebAssembly files: a URL prefix, or each file's URL. */
+/** Formerly where ONNX Runtime found its WebAssembly files; ONNX Runtime is no longer used. */
 export type OrtWasmPaths = string | { mjs?: string; wasm?: string };
 
 export interface WorkerConfig {
-  ortWasmPaths?: OrtWasmPaths;
   threads?: number;
+  /** The prefill in a worker of its own (true) or the model's (false); default: by the device's memory. */
+  prefillWorker?: boolean;
   files?: Partial<Record<ModelFileName, string>>;
   /** null: no caching. */
   cacheName: string | null;

@@ -2,9 +2,9 @@
 // VieNeu-TTS v3 Turbo in a worker: what its server does for one request, with the text
 // pipeline in TypeScript plus sea-g2p compiled to WebAssembly. For one sentence:
 // text → chunks (text.ts) → phonemes → token ids → prompt embeddings (model.ts) → backbone
-// prefill (ONNX Runtime, in a worker of its own: prefill.ts), then frame by frame on this
-// thread: the acoustic decoder picks 16 codes (acoustic.ts), the backbone steps once
-// (backbone.ts); meanwhile the MOSS codec turns groups of frames into 48 kHz audio in a
+// prefill (backbone.ts, in a worker of its own if memory allows: prefill.ts), then frame by
+// frame on this thread: the acoustic decoder picks 16 codes (acoustic.ts), the backbone steps
+// once (backbone.ts); meanwhile the MOSS codec turns groups of frames into 48 kHz audio in a
 // worker of its own (codec.ts, moss.ts), and the prefill reads the next chunk's prompt.
 // Chunks are joined with the server's pauses.
 //
@@ -23,8 +23,8 @@ import { Embedder, RepetitionWindow, SAMPLING, headsFromNpz, readNpz, sample, sp
 import { AcousticDecoder } from './acoustic';
 import { CodecWorker, LocalCodec, type Codec, type CodecSpec, type Decoded } from './codec';
 import { MossDecoder } from './moss';
-import { BackboneDecoder } from './backbone';
-import { LocalPrefill, PrefillWorker, type Prefill, type Prefilled } from './prefill';
+import { BackboneDecoder, type BackboneShape } from './backbone';
+import { LocalPrefill, PrefillWorker, prefillThreads, type Prefill, type Prefilled } from './prefill';
 import { SimdArena } from './simd';
 
 declare const self: DedicatedWorkerGlobalScope;
@@ -51,8 +51,32 @@ function configure(c: WorkerConfig): void {
   settings = c;
 }
 
-/** ONNX Runtime's threads for the prefill; four is where the measured speed levels off. */
-const prefillThreads = () => settings.threads ?? Math.min(4, Math.max(1, (navigator.hardwareConcurrency || 2) - 1));
+/**
+ * Whether the prefill gets a worker of its own, reading the next chunk while this one is
+ * generated: a second copy of the backbone (~130 MB). Not where the browser says the device
+ * has under 4 GB (Chrome tells; Safari and Firefox do not).
+ */
+function prefillInWorker(): boolean {
+  if (settings.prefillWorker !== undefined) return settings.prefillWorker;
+  const memory = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+  return memory === undefined || memory >= 4;
+}
+
+/**
+ * Threads for the prefill's matrix products, if the page is cross-origin isolated (else one):
+ * up to 4, leaving one core for the generation (and the codec's).
+ */
+const threadsForPrefill = () =>
+  (globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated ? Math.max(1, settings.threads ?? Math.min(4, (navigator.hardwareConcurrency || 2) - 1)) : 1;
+const spawnHelper = () => new Worker(new URL('./helper.ts', import.meta.url), { type: 'module' });
+
+const BACKBONE: BackboneShape = {
+  layers: config.num_hidden_layers,
+  heads: config.num_attention_heads,
+  kvHeads: config.num_key_value_heads,
+  headDim: config.head_dim,
+  maxPositions: config.max_position_embeddings,
+};
 
 /** A model file, at the URL the page chose for it if any. */
 const fileFor = (name: ModelFileName): ModelFile => ({ ...MODEL_FILES[name], url: settings.files?.[name] ?? MODEL_FILES[name].url });
@@ -126,9 +150,9 @@ interface Model {
   heads: Heads;
   /** Where the heads are, and their matvec. */
   arena: SimdArena;
-  /** The backbone's prefill (the prompt at once), in ONNX Runtime, in a worker of its own if it can (prefill.ts). */
+  /** The backbone's prefill (the prompt at once), in a worker of its own or here (prefill.ts). */
   prefill: Prefill;
-  /** Its steps, run here from the prefill's cache (backbone.ts). */
+  /** Its steps, run here (backbone.ts). */
   backbone: BackboneDecoder;
   /** Run here, not in ONNX Runtime (acoustic.ts). */
   acoustic: AcousticDecoder;
@@ -163,16 +187,14 @@ function loadModel(): Promise<Model> {
     const { heads, arena } = loadHeads(await get('heads'));
 
     // The backbone's steps run here, with their own copy of its weights (packed for the
-    // kernels); then the files go to the prefill, in ONNX Runtime.
+    // kernels); then the files go to the prefill's worker, if it has one, for its copy.
     const prefillGraph = await get('prefill');
     const weights = await get('backbone');
-    const backbone = BackboneDecoder.load(new Uint8Array(prefillGraph), new Uint8Array(weights), {
-      layers: config.num_hidden_layers,
-      heads: config.num_attention_heads,
-      kvHeads: config.num_key_value_heads,
-      headDim: config.head_dim,
-      maxPositions: config.max_position_embeddings,
-    });
+    const inWorker = typeof Worker !== 'undefined' && prefillInWorker();
+    const threads = typeof Worker !== 'undefined' ? threadsForPrefill() : 1;
+    // Here, the prefill's helpers share the weights: a shared memory.
+    const local = { ...BACKBONE, shared: threads > 1 };
+    let backbone = BackboneDecoder.load(new Uint8Array(prefillGraph), new Uint8Array(weights), inWorker ? { ...BACKBONE, prefillRows: 0 } : local);
     const acoustic = AcousticDecoder.load(new Uint8Array(await get('acoustic')), config.local_num_attention_heads);
     const spec = (JSON.parse(new TextDecoder().decode(await get('codecMeta'))) as { streaming_decode: CodecSpec }).streaming_decode;
     const died = () => (model = null); // a worker died: start again for the next sentence
@@ -181,15 +203,16 @@ function loadModel(): Promise<Model> {
     // The generation keeps this thread; the prefill and the codec have one each, started at once.
     // If they cannot, here (their files went to the worker: read again, from the cache).
     const startPrefill = async (): Promise<Prefill> => {
-      const init = { threads: prefillThreads(), wasmPaths: settings.ortWasmPaths };
-      if (typeof Worker !== 'undefined')
+      if (inWorker)
         try {
           const worker = new Worker(new URL('./prefill-worker.ts', import.meta.url), { type: 'module' });
-          return await PrefillWorker.start(worker, { ...init, graph: prefillGraph, data: weights }, died);
+          return await PrefillWorker.start(worker, { graph: prefillGraph, data: weights, shape: BACKBONE, threads }, died);
         } catch (err) {
           inPlace('prefill', err);
+          // This copy has no room for the prefill's arrays: load it again with them.
+          backbone = BackboneDecoder.load(new Uint8Array(await get('prefill')), new Uint8Array(await get('backbone')), local);
         }
-      return LocalPrefill.start({ ...init, graph: await get('prefill'), data: await get('backbone') });
+      return new LocalPrefill(backbone, yieldToEvents, await prefillThreads(backbone, threads, spawnHelper));
     };
     const startCodec = async (): Promise<Codec> => {
       if (typeof Worker !== 'undefined')
@@ -212,7 +235,7 @@ function loadModel(): Promise<Model> {
   })().catch((err: unknown) => {
     model = null; // tried again next time (e.g. back online)
     const message = err instanceof Error ? err.message : String(err);
-    // ONNX Runtime could not get its memory: say what helps.
+    // The browser would not give the memory: say what helps.
     const hint = /out of memory/i.test(message) ? 'Không đủ bộ nhớ để khởi động model (đóng bớt tab, hoặc đóng hẳn trình duyệt rồi mở lại). ' : '';
     post({ type: 'load-error', message: hint + message });
     throw err;
@@ -335,7 +358,8 @@ async function generate(
   const { maxFrames } = p;
   const pre = await p.prefilled;
   check();
-  m.backbone.start(pre.keys, pre.values, pre.length);
+  // Read in the prefill's worker: its cache comes over (else it is in place already).
+  if (pre.keys && pre.values) m.backbone.start(pre.keys, pre.values, pre.length);
   const h = pre.hidden;
   laps.lap('prefillMs');
 
