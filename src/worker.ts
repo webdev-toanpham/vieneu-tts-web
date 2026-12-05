@@ -162,13 +162,16 @@ interface Model {
 
 let model: Promise<Model> | null = null;
 
-/** The heads, copied into WebAssembly memory for SIMD matvec (the npz buffer can go). */
+/**
+ * The heads, copied into WebAssembly memory for SIMD matvec (the npz buffer can go): the
+ * audio table as int8 (12.6 MB rather than 50; model.ts EmbeddingRows), the rest as is.
+ */
 function loadHeads(npz: ArrayBuffer): { heads: Heads; arena: SimdArena } {
   const arrays = readNpz(npz);
   // + 16 bytes each: arrays start on 16 bytes
-  const bytes = [...arrays.values()].reduce((n, a) => n + a.data.length * 4 + 16, 0);
+  const bytes = [...arrays].reduce((n, [name, a]) => n + (name === 'audio_emb' ? a.data.length + (a.data.length / config.hidden_size) * 4 + 32 : a.data.length * 4 + 16), 0);
   const arena = new SimdArena(bytes, { h: config.hidden_size, maxRows: Math.max(config.audio_vocab_size, config.text_vocab_size) });
-  return { heads: headsFromNpz(arrays, (n) => arena.alloc(n)), arena };
+  return { heads: headsFromNpz(arrays, (n) => arena.alloc(n), (n) => arena.allocInt8(n)), arena };
 }
 
 function loadModel(): Promise<Model> {
@@ -372,6 +375,7 @@ async function generate(
   const tok = new Float32Array(2 * H);
   const hid = new Float32Array(2 * H);
   const slot = new Float32Array(H);
+  const code = new Float32Array(H);
   // Groups of frames go to the codec. In its own worker it decodes while the next frames are
   // generated, and the audio comes back in order; in this one, it decodes in between.
   const stream = ++codecStreams;
@@ -403,15 +407,16 @@ async function generate(
     laps.lap('acousticMs');
     const slot0 = hid.slice(0, H);
     const codes: number[] = new Array(NVQ);
-    m.arena.matvec(m.heads.audioEmb, 0, VA, H, hid, H, logits);
+    m.arena.matvec8(m.heads.audioEmb, 0, VA, H, hid, H, logits);
     codes[0] = sample(logits, hist[0], SAMPLING);
     hist[0].add(codes[0]);
     laps.lap('logitsMs');
     for (let ch = 1; ch < NVQ; ch++) {
       const e = (ch - 1) * VA + codes[ch - 1];
-      m.acoustic.run(m.heads.audioEmb.subarray(e * H, (e + 1) * H), 1, hid);
+      m.heads.audioEmb.get(e, code);
+      m.acoustic.run(code, 1, hid);
       laps.lap('acousticMs');
-      m.arena.matvec(m.heads.audioEmb, ch * VA * H, VA, H, hid, 0, logits);
+      m.arena.matvec8(m.heads.audioEmb, ch * VA, VA, H, hid, 0, logits);
       codes[ch] = sample(logits, hist[ch], SAMPLING);
       hist[ch].add(codes[ch]);
       laps.lap('logitsMs');

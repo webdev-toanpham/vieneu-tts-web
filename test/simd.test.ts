@@ -261,3 +261,35 @@ describe('qgemm on several threads (pool.ts)', () => {
     }
   });
 });
+
+describe('SimdArena matvec8 (logits against an int8 table)', () => {
+  it('scores rows as the float matvec scores their dequantized values, to the vector’s 14 bits', async () => {
+    const { EmbeddingRows } = await import('../src/model');
+    const [H, rows] = [768, 300];
+    const arena = new SimdArena(rows * H * 2 + rows * 8 + 1024, { h: H, maxRows: 1024 });
+    const data = Float32Array.from({ length: rows * H }, (_, i) => Math.sin(i * 0.37) * (1 + (i % 11)) * 0.01);
+    const table = EmbeddingRows.int8(data, H, (n) => arena.allocInt8(n), (n) => arena.alloc(n));
+    const dequantized = new Float32Array(rows * H);
+    for (let r = 0; r < rows; r++) table.get(r, dequantized, r * H);
+    const vec = Float32Array.from({ length: H + 5 }, (_, i) => Math.cos(i * 0.11) * 2);
+    const want = new Float32Array(rows - 7);
+    const got = new Float32Array(rows - 7);
+    matvec(dequantized, 7 * H, rows - 7, H, vec, 5, want);
+    arena.matvec8(table, 7, rows - 7, H, vec, 5, got);
+    const scale = Math.max(...want.map(Math.abs));
+    got.forEach((x, r) => expect(Math.abs(x - want[r])).toBeLessThan(scale * 1e-3));
+  });
+
+  it('keeps each value within half a step of its row’s scale', async () => {
+    const { EmbeddingRows } = await import('../src/model');
+    const H = 32;
+    const data = Float32Array.from({ length: 4 * H }, (_, i) => Math.sin(i) * (i < H ? 0 : 1 + i / 20));
+    const t = EmbeddingRows.int8(data, H);
+    const row = new Float32Array(H);
+    for (let r = 0; r < 4; r++) {
+      t.get(r, row);
+      const step = t.scales![r];
+      row.forEach((v, i) => expect(Math.abs(v - data[r * H + i])).toBeLessThanOrEqual(step / 2 + 1e-7));
+    }
+  });
+});

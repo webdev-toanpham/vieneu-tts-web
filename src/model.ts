@@ -94,11 +94,65 @@ function readNpy(buf: ArrayBuffer, start: number, size: number): NpyArray {
   return { data, shape };
 }
 
+/**
+ * Rows of an embedding table, as stored: float32, or int8 with a scale per row (a quarter of
+ * the memory, and of the reading for each frame's logits: simd.ts matvec8). The int8 rows'
+ * error (~46 dB SNR at the backbone's input) is well under the noise of the backbone's own
+ * int8 quantization of its input (~31 dB); the codes' sampling distributions move by 0.3%
+ * (median total variation).
+ */
+export class EmbeddingRows {
+  private constructor(
+    /** Floats of a row. */
+    readonly H: number,
+    readonly floats: Float32Array | null,
+    readonly int8: Int8Array | null,
+    readonly scales: Float32Array | null,
+  ) {}
+
+  static float(data: Float32Array, H: number): EmbeddingRows {
+    return new EmbeddingRows(H, data, null, null);
+  }
+
+  /** `data` (rows of H floats) as int8, each row by its largest magnitude / 127. */
+  static int8(data: Float32Array, H: number, alloc8: (n: number) => Int8Array = (n) => new Int8Array(n), alloc: (n: number) => Float32Array = (n) => new Float32Array(n)): EmbeddingRows {
+    const rows = data.length / H;
+    const q = alloc8(data.length);
+    const scales = alloc(rows);
+    for (let r = 0; r < rows; r++) {
+      let max = 0;
+      for (let i = r * H; i < (r + 1) * H; i++) max = Math.max(max, Math.abs(data[i]));
+      const scale = Math.fround(max / 127) || 1;
+      scales[r] = scale;
+      for (let i = r * H; i < (r + 1) * H; i++) q[i] = Math.round(data[i] / scale);
+    }
+    return new EmbeddingRows(H, null, q, scales);
+  }
+
+  /** out[off…] += row r */
+  add(r: number, out: Float32Array, off: number): void {
+    const { H } = this;
+    if (this.floats) {
+      for (let i = 0, b = r * H; i < H; i++) out[off + i] += this.floats[b + i];
+      return;
+    }
+    const q = this.int8!;
+    const s = this.scales![r];
+    for (let i = 0, b = r * H; i < H; i++) out[off + i] += q[b + i] * s;
+  }
+
+  /** out[off…] = row r */
+  get(r: number, out: Float32Array, off = 0): void {
+    out.fill(0, off, off + this.H);
+    this.add(r, out, off);
+  }
+}
+
 export interface Heads {
   /** (text_vocab, H) */
   textEmb: Float32Array;
-  /** (n_vq, audio_vocab, H) */
-  audioEmb: Float32Array;
+  /** (n_vq · audio_vocab) rows of H */
+  audioEmb: EmbeddingRows;
   /** Speaker projection: Linear (H × 192) then LayerNorm. */
   xvecW: Float32Array;
   xvecB: Float32Array;
@@ -109,9 +163,9 @@ export interface Heads {
 
 /**
  * The heads, each array copied into one from `alloc` (e.g. a SimdArena's), so the npz
- * buffer can be let go.
+ * buffer can be let go; the audio table as int8 if `alloc8` is given (into arrays from it).
  */
-export function headsFromNpz(arrays: Map<string, NpyArray>, alloc: (length: number) => Float32Array = (n) => new Float32Array(n)): Heads {
+export function headsFromNpz(arrays: Map<string, NpyArray>, alloc: (length: number) => Float32Array = (n) => new Float32Array(n), alloc8?: (length: number) => Int8Array): Heads {
   const get = (name: string) => {
     const a = arrays.get(name);
     if (!a) throw new Error(`heads: ${name} missing`);
@@ -119,9 +173,12 @@ export function headsFromNpz(arrays: Map<string, NpyArray>, alloc: (length: numb
     copy.set(a.data);
     return copy;
   };
+  const audio = arrays.get('audio_emb');
+  if (!audio) throw new Error('heads: audio_emb missing');
+  const H = audio.shape[audio.shape.length - 1];
   return {
     textEmb: get('text_emb'),
-    audioEmb: get('audio_emb'),
+    audioEmb: alloc8 ? EmbeddingRows.int8(audio.data, H, alloc8, alloc) : EmbeddingRows.float(get('audio_emb'), H),
     xvecW: get('xvec_w'),
     xvecB: get('xvec_b'),
     lnW: get('xvec_ln_w'),
@@ -175,8 +232,7 @@ export class Embedder {
     for (let ch = 0; ch < this.cfg.n_vq; ch++) {
       const code = codes[ch];
       if (code === this.cfg.audio_pad_token_id) continue;
-      const b = (ch * VA + code) * H;
-      for (let i = 0; i < H; i++) out[off + i] += audioEmb[b + i];
+      audioEmb.add(ch * VA + code, out, off);
     }
   }
 

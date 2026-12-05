@@ -558,6 +558,54 @@ const quant16Body = [
   ...END,
 ];
 
+/** Local slots after `params` parameters, by name, and their declaration. */
+function frame(params: number, i32s: string[], f32s: string[], v128s: string[]) {
+  const at: Record<string, number> = {};
+  let n = params;
+  for (const x of [...i32s, ...f32s, ...v128s]) at[x] = n++;
+  if (n > 127) throw new Error('simd: too many locals');
+  const decl = vec(([[i32s.length, I32], [f32s.length, F32], [v128s.length, V128]] as number[][]).filter((d) => d[0] > 0));
+  return { at, decl };
+}
+
+// matvec8(table, scales, rows, h, x, xs, out): out[r] = f32(Σ_i table[r][i]·x[i]) · scales[r] · xs,
+// the logits against an int8 embedding table (model.ts EmbeddingRows): rows of h int8 (h %
+// 16 == 0), x the vector as int16 of at most 14 bits (so that h ≤ 2048 products fit an int32).
+const matvec8Body = (() => {
+  const { at: v, decl } = frame(7, ['r', 'wp', 'xp', 'xend', 'sp', 'op'], [], ['a0', 'a1', 't']);
+  const [TBL, SCALES, ROWS, HH, X, XS, OUTP] = [0, 1, 2, 3, 4, 5, 6];
+  return [
+    ...decl,
+    ...get(TBL), ...set(v.wp), ...get(SCALES), ...set(v.sp), ...get(OUTP), ...set(v.op),
+    ...i32(0), ...set(v.r),
+    ...BLOCK, ...LOOP,
+    ...get(v.r), ...get(ROWS), ...GE_U, ...brIf(1),
+    ...V128_ZERO, ...set(v.a0), ...V128_ZERO, ...set(v.a1),
+    ...get(X), ...set(v.xp),
+    ...get(X), ...get(HH), ...i32(1), ...SHL, ...ADD, ...set(v.xend),
+    ...LOOP,
+    ...get(v.wp), ...v128Load(0), ...set(v.t),
+    ...get(v.a0), ...get(v.t), ...EXTEND_LOW, ...get(v.xp), ...v128Load(0), ...DOT, ...I32X4_ADD, ...set(v.a0),
+    ...get(v.a1), ...get(v.t), ...EXTEND_HIGH, ...get(v.xp), ...v128Load(16), ...DOT, ...I32X4_ADD, ...set(v.a1),
+    ...get(v.wp), ...i32(16), ...ADD, ...set(v.wp),
+    ...get(v.xp), ...i32(32), ...ADD, ...set(v.xp),
+    ...get(v.xp), ...get(v.xend), ...LT_U, ...brIf(0),
+    ...END,
+    ...get(v.a0), ...get(v.a1), ...I32X4_ADD, ...set(v.a0),
+    ...get(v.op),
+    ...get(v.a0), ...ilane(0), ...get(v.a0), ...ilane(1), ...ADD, ...get(v.a0), ...ilane(2), ...ADD, ...get(v.a0), ...ilane(3), ...ADD,
+    0xb2, // f32.convert_i32_s
+    ...get(v.sp), 0x2a, 2, 0, 0x94, // · scales[r]
+    ...get(XS), 0x94, // · xs
+    ...F32_STORE,
+    ...get(v.op), ...i32(4), ...ADD, ...set(v.op),
+    ...get(v.sp), ...i32(4), ...ADD, ...set(v.sp),
+    ...get(v.r), ...i32(1), ...ADD, ...set(v.r),
+    ...br(0), ...END, ...END,
+    ...END,
+  ];
+})();
+
 // ── Relaxed SIMD: the int8 products with i32x4.relaxed_dot_i8x16_i7x16_add_s ──────────
 //
 // One instruction multiplies 16 int8 weights by 16 inputs and adds them, by 4, to 4 int32
@@ -571,16 +619,6 @@ const quant16Body = [
 const RDOT = simd(0x113); // i32x4.relaxed_dot_i8x16_i7x16_add_s
 const [I8X16_SPLAT, I8X16_SHR_U, I32X4_MUL, I32X4_SUB, NARROW_I16_U] = [simd(0x0f), simd(0x6d), simd(0xb5), simd(0xb1), simd(0x66)];
 const [I32_LOAD, I32_STORE, I32_TRUNC_F32_S] = [[0x28, 2, 0], [0x36, 2, 0], [0xa8]];
-
-/** Local slots after `params` parameters, by name, and their declaration. */
-function frame(params: number, i32s: string[], f32s: string[], v128s: string[]) {
-  const at: Record<string, number> = {};
-  let n = params;
-  for (const x of [...i32s, ...f32s, ...v128s]) at[x] = n++;
-  if (n > 127) throw new Error('simd: too many locals');
-  const decl = vec(([[i32s.length, I32], [f32s.length, F32], [v128s.length, V128]] as number[][]).filter((d) => d[0] > 0));
-  return { at, decl };
-}
 
 // quant8(x, count, q, zp) → scale: DynamicQuantizeLinear of `count` floats (count % 16 == 0),
 // the uint8 values to q, the zero point (int32) to address zp.
@@ -706,7 +744,7 @@ const qgemm8Body = (() => {
 // qlinear8(x, rows, k, w, n, ws, sums, out, q, zp): qlinear with relaxed dot products: x
 // (rows × k floats) quantized at once into q (quant8; its zero point at address zp), then
 // row by row, 16 columns at a time. k % 16 == 0, n % 16 == 0.
-const QUANT8 = 9; // function index
+const QUANT8 = 10; // function index
 const qlinear8Body = (() => {
   const { at: v, decl } = frame(
     10,
@@ -777,12 +815,12 @@ const sig = (params: number[], results: number[]) => [0x60, ...vec(params.map((t
 
 /**
  * The module: imports its memory (env.memory; shared, for threads: pool.ts), exports matvec,
- * qgemv, sgemm, softmax, gelu, qlinear, silu_mul, qgemm, quant16, and with relaxed SIMD
+ * qgemv, sgemm, softmax, gelu, qlinear, silu_mul, qgemm, quant16, matvec8, and with relaxed SIMD
  * quant8, qgemm8, qlinear8.
  */
 const moduleBytes = (shared: boolean, relaxed: boolean) => {
-  const names = ['matvec', 'qgemv', 'sgemm', 'softmax', 'gelu', 'qlinear', 'silu_mul', 'qgemm', 'quant16', ...(relaxed ? ['quant8', 'qgemm8', 'qlinear8'] : [])];
-  const bodies = [matvecBody, qgemvBody, sgemmBodyOf(relaxed), softmaxBody, geluBody, qlinearBody, siluBody, qgemmBody, quant16Body, ...(relaxed ? [quant8Body, qgemm8Body, qlinear8Body] : [])];
+  const names = ['matvec', 'qgemv', 'sgemm', 'softmax', 'gelu', 'qlinear', 'silu_mul', 'qgemm', 'quant16', 'matvec8', ...(relaxed ? ['quant8', 'qgemm8', 'qlinear8'] : [])];
+  const bodies = [matvecBody, qgemvBody, sgemmBodyOf(relaxed), softmaxBody, geluBody, qlinearBody, siluBody, qgemmBody, quant16Body, matvec8Body, ...(relaxed ? [quant8Body, qgemm8Body, qlinear8Body] : [])];
   return Uint8Array.from([
     ...[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
     ...section(
@@ -794,11 +832,12 @@ const moduleBytes = (shared: boolean, relaxed: boolean) => {
         sig([I32, I32, I32, I32], [F32]), // 8 quant8
         sig([I32, I32, I32, I32, I32, F32, I32, I32, I32, I32, I32], []), // 9 qgemm8
         fnType(10), // 10 qlinear8
+        sig([I32, I32, I32, I32, I32, F32, I32], []), // 11 matvec8
       ]),
     ),
     // import memory: min 1 page; shared, up to 4 GB (any shared memory of that size or less)
     ...section(2, vec([[...str('env'), ...str('memory'), 0x02, ...(shared ? [0x03, 1, ...uleb(65536)] : [0x00, 1])]])),
-    ...section(3, vec([[1], [0], [2], [3], [4], [2], [5], [6], [7], ...(relaxed ? [[8], [9], [10]] : [])])),
+    ...section(3, vec([[1], [0], [2], [3], [4], [2], [5], [6], [7], [11], ...(relaxed ? [[8], [9], [10]] : [])])),
     ...section(7, vec(names.map((name, i) => [...str(name), 0x00, i]))),
     ...section(10, vec(bodies.map((b) => [...uleb(b.length), ...b]))),
   ]);
@@ -887,6 +926,8 @@ export class SimdArena {
   private readonly runSilu: (src: number, n: number, dst: number) => void;
   private readonly runQgemm: (x: number, rows: number, k: number, w: number, n: number, xs: number, ws: number, out: number, ldo: number) => void;
   private readonly runQuant16: (x: number, count: number, q: number) => number;
+  private readonly runMatvec8: (table: number, scales: number, rows: number, h: number, x: number, xs: number, out: number) => void;
+  private readonly x16: Int16Array;
   private readonly runQuant8: ((x: number, count: number, q: number, zp: number) => number) | null;
   private readonly runQgemm8: ((...args: number[]) => void) | null;
   private readonly runQlinear8: ((x: number, rows: number, k: number, w: number, n: number, ws: number, sums: number, out: number, q: number, zp: number) => void) | null;
@@ -900,7 +941,7 @@ export class SimdArena {
   /** Room for `bytes` of arrays (each aligned to 16 bytes: count 16 more each), plus scratch. */
   constructor(bytes: number, { h = 0, maxRows = 0, maxK = 0, maxN = 0, shared = false, relaxed = RELAXED_SIMD }: ArenaScratch = {}) {
     if (h % 16) throw new Error('simd: h must be a multiple of 16');
-    this.end = bytes + (h + maxRows + maxN) * 4 + maxK * 8 + 4 * 16; // + room to align the scratch arrays
+    this.end = bytes + (h + maxRows + maxN) * 4 + maxK * 8 + h * 2 + 5 * 16; // + room to align the scratch arrays
     const pages = Math.ceil(this.end / PAGE);
     this.memory = new WebAssembly.Memory({ initial: pages, maximum: pages, shared }); // never grows
     this.relaxed = relaxed;
@@ -914,6 +955,7 @@ export class SimdArena {
     this.runSilu = instance.exports.silu_mul as SimdArena['runSilu'];
     this.runQgemm = instance.exports.qgemm as SimdArena['runQgemm'];
     this.runQuant16 = instance.exports.quant16 as SimdArena['runQuant16'];
+    this.runMatvec8 = instance.exports.matvec8 as SimdArena['runMatvec8'];
     this.runQuant8 = relaxed ? (instance.exports.quant8 as NonNullable<SimdArena['runQuant8']>) : null;
     this.runQgemm8 = relaxed ? (instance.exports.qgemm8 as NonNullable<SimdArena['runQgemm8']>) : null;
     this.runQlinear8 = relaxed ? (instance.exports.qlinear8 as NonNullable<SimdArena['runQlinear8']>) : null;
@@ -921,6 +963,7 @@ export class SimdArena {
     this.out = this.alloc(maxRows);
     this.xPairs = new Int16Array(this.memory.buffer, this.bytes(maxK * 8), maxK * 4);
     this.qOut = new Int32Array(this.memory.buffer, this.bytes(maxN * 4), maxN);
+    this.x16 = new Int16Array(this.memory.buffer, this.bytes(h * 2), h);
   }
 
   /** The offset of `length` bytes of the memory, 16-aligned. */
@@ -955,6 +998,24 @@ export class SimdArena {
     if (H % 16 || H > this.vec.length || rows > this.out.length) throw new Error('simd: sizes');
     this.vec.set(vec.subarray(vo, vo + H));
     this.runMatvec(table.byteOffset + base * 4, rows, H, this.vec.byteOffset, this.out.byteOffset, stride * 4);
+    out.set(this.out.subarray(0, rows));
+  }
+
+  /**
+   * matvec against an int8 table (rows of H int8 and a scale per row, model.ts EmbeddingRows,
+   * in this arena): out[r] = row (base + r) · vec[vo…vo+H), the vector quantized to 14 bits.
+   */
+  matvec8(table: { int8: Int8Array | null; scales: Float32Array | null }, base: number, rows: number, H: number, vec: Float32Array, vo: number, out: Float32Array): void {
+    const q = table.int8;
+    const scales = table.scales;
+    if (!q || !scales || q.buffer !== this.memory.buffer || scales.buffer !== this.memory.buffer) throw new Error('simd: int8 table outside the arena');
+    if (H % 16 || H > this.x16.length || H > 2048 || rows > this.out.length || (base + rows) * H > q.length) throw new Error('simd: sizes');
+    let max = 0;
+    for (let i = vo; i < vo + H; i++) max = Math.max(max, Math.abs(vec[i]));
+    const xs = Math.fround(max / 8191) || 1;
+    const x = this.x16;
+    for (let i = 0; i < H; i++) x[i] = Math.round(vec[vo + i] / xs);
+    this.runMatvec8(q.byteOffset + base * H, scales.byteOffset + base * 4, rows, H, x.byteOffset, xs, this.out.byteOffset);
     out.set(this.out.subarray(0, rows));
   }
 
