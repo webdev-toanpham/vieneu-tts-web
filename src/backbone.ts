@@ -179,7 +179,8 @@ export class BackboneDecoder {
     const cacheFloats = 2 * L * kvHeads * maxPositions * headDim;
     const ff = weights[0].gate.n;
     const H = heads * headDim;
-    const scaleFloats = weights.reduce((n, w) => n + Object.values(w).reduce((s, m) => s + m.n + 4, 0), 0);
+    // scales, and the column sums (relaxed SIMD)
+    const scaleFloats = 2 * weights.reduce((n, w) => n + Object.values(w).reduce((s, m) => s + m.n + 4, 0), 0);
     const scratchFloats = 4 * heads * headDim + (heads + 2 * kvHeads) * headDim + 3 * weights[0].gate.n + roundUp16(maxPositions) + 64;
     const qkvN = (heads + 2 * kvHeads) * headDim;
     const preFloats = prefillFloats(roundUp4(shape.prefillRows ?? 512), H, qkvN, ff, roundUp16(maxPositions), headDim);
@@ -206,6 +207,11 @@ export class BackboneDecoder {
     const inv = [...tensors.values()].filter((t) => t.dims.join() === `1,1,${headDim / 2}` && t.type === 1);
     if (inv.length !== 1) throw new Error('backbone: rotary frequencies not found');
     return new BackboneDecoder(arena, shape, layers, floats(get('c.norm.weight')), floats(inv[0]));
+  }
+
+  /** Whether its int8 kernels use relaxed SIMD (a pool's helpers must too). */
+  get relaxed(): boolean {
+    return this.arena.relaxed;
   }
 
   /** The memory of the weights and the cache (shared if loaded so: a pool's helpers work on it). */
@@ -326,9 +332,7 @@ export class BackboneDecoder {
     };
     /** int8(src) (T rows of k) · L into dst, all rows quantized together. */
     const linear = (src: Float32Array, L: Linear, dst: Float32Array, ldo = L.n) => {
-      const xs = arena.quant16(src, T * L.k, q16);
-      q16.fill(0, T * L.k, T4 * L.k);
-      arena.qgemm(q16, T4, L, xs, dst, ldo);
+      arena.qgemm(q16, T4, L, arena.quantRows(src, T, L.k, T4, q16), dst, ldo);
     };
     const add = (dst: Float32Array, src: Float32Array) => {
       for (let i = 0, n = T * H; i < n; i++) dst[i] = f(dst[i] + src[i]);
@@ -375,11 +379,10 @@ export class BackboneDecoder {
       add(x, h);
 
       rmsRows(x, layer.postNorm, h);
-      const xs = arena.quant16(h, T * H, q16);
-      q16.fill(0, T * H, T4 * H);
+      const xq = arena.quantRows(h, T, H, T4, q16);
       for (let r = 0; r < T4; r += GU_ROWS) {
         const n = Math.min(GU_ROWS, T4 - r);
-        arena.qgemm(q16.subarray(r * H), n, layer.gu, xs, gu);
+        arena.qgemm(q16, n, layer.gu, xq, gu, layer.gu.n, r);
         for (let t = 0; t < n; t++) arena.siluMul(gu.subarray(t * 2 * ff), ff, m.subarray((r + t) * ff));
       }
       linear(m, layer.down, h);

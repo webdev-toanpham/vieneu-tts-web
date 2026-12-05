@@ -7,7 +7,7 @@
 // - RMSNorm, with the float32 rounding of the graph's Pow, ReduceMean, Sqrt and Div.
 
 import type { OnnxTensor } from './onnx';
-import type { SimdArena } from './simd';
+import type { PackedLinear, SimdArena } from './simd';
 
 export const f = Math.fround;
 const EPS = f(1e-6);
@@ -43,13 +43,8 @@ export function rmsNorm(x: Float32Array, xo: number, n: number, w: Float32Array,
   for (let i = 0; i < n; i++) out[oo + i] = f(w[i] * f(x[xo + i] * inv));
 }
 
-/** An int8 MatMul: k inputs, n outputs, weights packed for qgemv, one scale per output. */
-export interface Linear {
-  k: number;
-  n: number;
-  w: Int8Array;
-  scale: Float32Array;
-}
+/** An int8 MatMul: k inputs, n outputs, weights packed for the kernels, one scale per output. */
+export type Linear = PackedLinear;
 
 /** Weights of a model (an int8 k × n matrix) and their column scales, before packing. */
 export interface Int8Weights {
@@ -79,7 +74,7 @@ export function packLinear(arena: SimdArena, parts: Int8Weights[]): Linear {
     scale.set(p.scale, col);
     col += p.n;
   }
-  return { k, n, w: arena.packInt8(w, k, n), scale };
+  return { k, n, w: arena.packInt8(w, k, n), scale, sums: arena.columnSums(w, k, n) };
 }
 
 /**

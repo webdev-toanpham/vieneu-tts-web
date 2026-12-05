@@ -16,7 +16,7 @@ import { Pool } from './pool';
 export async function prefillThreads(backbone: BackboneDecoder, threads: number, spawn: () => Worker): Promise<Pool | null> {
   if (threads < 2 || !(globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated || !(backbone.memory.buffer instanceof SharedArrayBuffer)) return null;
   try {
-    const pool = await Pool.create(threads, backbone.memory, spawn);
+    const pool = await Pool.create(threads, backbone.memory, backbone.relaxed, spawn);
     backbone.useThreads(pool);
     return pool;
   } catch (err) {
