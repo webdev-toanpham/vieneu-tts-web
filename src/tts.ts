@@ -28,8 +28,8 @@ export interface VieneuOptions {
   relaxedSimd?: boolean;
   /**
    * The int8 kernel to run rather than the fastest of this browser and CPU (ignored if it
-   * cannot run here), to compare speeds: all give the same audio. 'dot16' or 'extmul' with
-   * plain SIMD, 'rdot7' or 'rdot8' with relaxed SIMD.
+   * cannot run here), to compare speeds: all give the same audio. 'dot16', 'extmul' or
+   * 'extmul2' with plain SIMD, 'rdot7' or 'rdot8' with relaxed SIMD.
    */
   int8Kernel?: Int8Kernel;
   /** Other URLs for the model files (copies of the same files, e.g. on your own server). */

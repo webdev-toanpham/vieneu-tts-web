@@ -11,9 +11,9 @@
 // - qgemm: many rows times an int8 matrix (the backbone's prefill), each weight vector read
 //   once for 4 rows: ~29 GMAC/s on one thread of an M4, about ONNX Runtime Web's speed, on
 //   the decode steps' copy of the weights; quant16 quantizes its input.
-// - Three more kernels for the same int8 sums on bytes, further down: ARM's without relaxed
-//   SIMD (60 GMAC/s there in Chrome, 42 in Safari) and the relaxed dot product's (77 with
-//   7-bit inputs, 170 with whole ones on ARM, many rows at once). bestInt8Kernel picks.
+// - Four more kernels for the same int8 sums on bytes, further down: ARM's without relaxed
+//   SIMD (85 GMAC/s there in Chrome for a row, 75 for many) and the relaxed dot product's
+//   (88 and 75 with 7-bit inputs; 103 and 165 with whole ones, on ARM). bestInt8Kernel picks.
 
 // ── Assembling the module ─────────────────────────────────────────────────────────────
 
@@ -627,26 +627,36 @@ const matvec8Body = (() => {
 //   (smull), added by pairs to int32 (saddlp): 3 instructions per 8 products where
 //   i32x4.dot_i16x8_s takes 5 (it has no instruction of its own there, and wants the weights
 //   widened first). The inputs as q − 128 again; each column's sum comes out in two halves.
+// - 'extmul2', the same with two steps of k at once: their products are added as int16
+//   before they are widened, 5 instructions per 16 products (a sixth less in Safari, which
+//   has no instruction that widens and adds). For weights of ±127 at most, like 'rdot8':
+//   128·127 twice fits an int16, 128·128 twice does not.
 //
-// The weights are laid out for them (packInt8, except for 'dot16'): per group of 4 columns,
-// per 4 rows of k, 16 bytes, column by column (4 of k each). On x86 without relaxed SIMD the
-// first kernels stay ('dot16': pmaddwd is one instruction there).
+// The weights are laid out for them (packInt8, except for 'dot16'): per block of 16 columns,
+// per 4 rows of k, a line of 64 bytes: the 16 columns in turn, 4 of k each. A row times the
+// matrix (qlinear8) then reads the weights from their first byte to their last, in order:
+// the backbone's step reads 104 MB of them from memory at every frame, most of its time, and
+// one such stream is what a processor fetches ahead best (laid out by groups of 4 columns,
+// four short streams side by side, the step took a third longer). On x86 without relaxed
+// SIMD the first kernels stay ('dot16': pmaddwd is one instruction there).
 
 /**
- * How the int8 products are computed: 'dot16' and 'extmul' with plain SIMD, 'rdot7' and
- * 'rdot8' with relaxed SIMD. All give the same sums, bit for bit.
+ * How the int8 products are computed: 'dot16', 'extmul' and 'extmul2' with plain SIMD,
+ * 'rdot7' and 'rdot8' with relaxed SIMD. All give the same sums, bit for bit.
  */
-export type Int8Kernel = 'dot16' | 'extmul' | 'rdot7' | 'rdot8';
+export type Int8Kernel = 'dot16' | 'extmul' | 'extmul2' | 'rdot7' | 'rdot8';
 
 const RDOT = simd(0x113); // i32x4.relaxed_dot_i8x16_i7x16_add_s
 const [I8X16_SPLAT, I8X16_SHR_U, I32X4_MUL, I32X4_SUB, NARROW_I16_U] = [simd(0x0f), simd(0x6d), simd(0xb5), simd(0xb1), simd(0x66)];
-const [EXTMUL_LOW, EXTMUL_HIGH, EXTADD_PAIRS] = [simd(0x9c), simd(0x9d), simd(0x7e)]; // i16x8.extmul_{low,high}_i8x16_s, i32x4.extadd_pairwise_i16x8_s
+const [EXTMUL_LOW, EXTMUL_HIGH, EXTADD_PAIRS, I16X8_ADD] = [simd(0x9c), simd(0x9d), simd(0x7e), simd(0x8e)]; // i16x8.extmul_{low,high}_i8x16_s, i32x4.extadd_pairwise_i16x8_s, i16x8.add
 const [I32_LOAD, I32_STORE, I32_TRUNC_F32_S, I32_SUB] = [[0x28, 2, 0], [0x36, 2, 0], [0xa8], [0x6b]];
 /** i8x16.shuffle picking the even (0) or odd (1) int32 lanes of two vectors: a0 a2 b0 b2, or a1 a3 b1 b3. */
 const lanes32 = (odd: 0 | 1) => simd(0x0d, ...[0, 2, 4, 6].flatMap((l) => [0, 1, 2, 3].map((b) => (l + odd) * 4 + b)));
 
 /** Whether the kernel takes its inputs as q − 128 (int8) rather than q (uint8). */
-const biased = (kernel: Int8Kernel) => kernel === 'rdot8' || kernel === 'extmul';
+const biased = (kernel: Int8Kernel) => kernel === 'rdot8' || kernel === 'extmul' || kernel === 'extmul2';
+/** The kernel that takes any weights, for one that needs them within ±127. */
+const anyWeights = (kernel: Int8Kernel): Int8Kernel => (kernel === 'rdot8' ? 'rdot7' : kernel === 'extmul2' ? 'extmul' : kernel);
 
 // quant8(x, count, q, zp) → scale: DynamicQuantizeLinear of `count` floats (count % 16 == 0),
 // the uint8 values to q (with `bias`: minus 128, as int8), the zero point (int32) to address zp.
@@ -717,7 +727,7 @@ const dots = (kernel: Int8Kernel) => {
     };
   const one = { inputs: ['xv'], init: () => [] as number[], load: (v: Record<string, number>, xp: number) => [...get(xp), ...v128Splat32(0), ...set(v.xv)] };
   if (kernel === 'rdot8') return { ...one, sums: ['a'], step: (v: Record<string, number>, w: number, cell: number[]) => rdot(w, v.xv, cell[0]), total: (cell: number[]) => get(cell[0]) };
-  return {
+  const mul = {
     ...one,
     // columns 0 and 1 by halves in a, columns 2 and 3 in b
     sums: ['a', 'b'],
@@ -727,28 +737,75 @@ const dots = (kernel: Int8Kernel) => {
     ],
     total: (cell: number[]) => [...get(cell[0]), ...get(cell[1]), ...lanes32(0), ...get(cell[0]), ...get(cell[1]), ...lanes32(1), ...I32X4_ADD],
   };
+  if (kernel === 'extmul') return mul;
+  return {
+    ...mul,
+    inputs: ['xv', 'xw'],
+    /** Two steps of k at once ('extmul2'): the inputs of both, then both steps' products of a cell, added as int16. */
+    pair: {
+      load: (v: Record<string, number>, xp: number) => [...get(xp), ...v128Splat32(0), ...set(v.xv), ...get(xp), ...v128Splat32(4), ...set(v.xw)],
+      /** cell += weights `w` · the first step's inputs + weights `w2` · the second step's */
+      step: (v: Record<string, number>, w: number, w2: number, cell: number[]) =>
+        [EXTMUL_LOW, EXTMUL_HIGH].flatMap((half, i) => [
+          ...get(cell[i]),
+          ...get(w), ...get(v.xv), ...half, ...get(w2), ...get(v.xw), ...half, ...I16X8_ADD,
+          ...EXTADD_PAIRS, ...I32X4_ADD, ...set(cell[i]),
+        ]),
+    },
+  };
 };
+/** The pair of steps of a kernel that has one ('extmul2'). */
+const pairOf2 = (d: ReturnType<typeof dots>) => ('pair' in d ? d.pair : null);
 
 // qgemm8(q, rows, k, w, n, xs, zp, ws, sums, out, ldo): qgemm on bytes: q rows × k (quant8's;
-// zp its zero point, minus 128 if the kernel's inputs are), w packed for it, sums its n
-// column sums (int32). 8 columns at a time, 4 rows ('rdot7': 2, for x86's 16 registers).
+// zp its zero point, minus 128 if the kernel's inputs are), w packed for it (from a block of
+// 16 columns on), sums its n column sums (int32). 8 columns at a time (half of each line of
+// their block), 4 rows ('rdot7': 2, for x86's 16 registers).
 const qgemm8Body = (kernel: Int8Kernel) => {
   const d = dots(kernel);
   const R = kernel === 'rdot7' ? 2 : 4;
   const rows = Array.from({ length: R }, (_, r) => r);
   const { at: v, decl } = frame(
     11,
-    ['c0', 'cend', 'r', 'g', ...rows.map((r) => `xp${r}`), 'xend', 'wp0', 'wp1', 'gs', 'op', 'wsp', 'sp'],
+    ['c0', 'cend', 'r', 'g', ...rows.map((r) => `xp${r}`), 'xend', 'xpairs', 'wp', 'op', 'wsp', 'sp'],
     [],
-    [...rows.flatMap((r) => [0, 1].flatMap((c) => d.sums.map((s) => `${s}${r}${c}`))), 'w0', 'w1', ...d.inputs, 'sc0', 'sc1', 'zv'],
+    [...rows.flatMap((r) => [0, 1].flatMap((c) => d.sums.map((s) => `${s}${r}${c}`))), 'w0', 'w1', 'w2', 'w3', ...d.inputs, 'sc0', 'sc1', 'zv'],
   );
   const [Q, ROWS, K, W, N, XS, ZP, WS, SUMS, OUT, LDO] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
   /** The sums of row r's cell on weights vector c (columns 4c … 4c + 3 of the 8). */
   const cell = (r: number, c: number) => d.sums.map((s) => v[`${s}${r}${c}`]);
   const xp = rows.map((r) => v[`xp${r}`]);
+  const pair = pairOf2(d);
+  /** One step of k (4 of them) for every row: a line of weights, 4 inputs a row. */
+  const step = [
+    ...get(v.wp), ...v128Load(0), ...set(v.w0),
+    ...get(v.wp), ...v128Load(16), ...set(v.w1),
+    ...rows.flatMap((r) => [...d.load(v, xp[r]), ...d.step(v, v.w0, cell(r, 0)), ...d.step(v, v.w1, cell(r, 1))]),
+    ...xp.flatMap((p) => [...get(p), ...i32(4), ...ADD, ...set(p)]),
+    ...get(v.wp), ...i32(64), ...ADD, ...set(v.wp),
+  ];
+  /** The loop over k: by pairs of steps while there are two ('extmul2'), then a last one if k / 4 is odd. */
+  const overK = pair
+    ? [
+        ...get(xp[0]), ...get(K), ...i32(-8), ...I32_AND, ...ADD, ...set(v.xpairs),
+        ...BLOCK, ...LOOP,
+        ...get(xp[0]), ...get(v.xpairs), ...GE_U, ...brIf(1),
+        ...get(v.wp), ...v128Load(0), ...set(v.w0),
+        ...get(v.wp), ...v128Load(16), ...set(v.w1),
+        ...get(v.wp), ...v128Load(64), ...set(v.w2),
+        ...get(v.wp), ...v128Load(80), ...set(v.w3),
+        ...rows.flatMap((r) => [...pair.load(v, xp[r]), ...pair.step(v, v.w0, v.w2, cell(r, 0)), ...pair.step(v, v.w1, v.w3, cell(r, 1))]),
+        ...xp.flatMap((p) => [...get(p), ...i32(8), ...ADD, ...set(p)]),
+        ...get(v.wp), ...i32(128), ...ADD, ...set(v.wp),
+        ...br(0), ...END, ...END,
+        ...BLOCK,
+        ...get(xp[0]), ...get(v.xend), ...GE_U, ...brIf(0),
+        ...step,
+        ...END,
+      ]
+    : [...LOOP, ...step, ...get(xp[0]), ...get(v.xend), ...LT_U, ...brIf(0), ...END];
   return [
     ...decl,
-    ...get(K), ...i32(2), ...SHL, ...set(v.gs),
     ...d.init(v),
     ...get(ZP), ...I32X4_SPLAT, ...set(v.zv),
     ...i32(0), ...set(v.c0),
@@ -765,17 +822,9 @@ const qgemm8Body = (kernel: Int8Kernel) => {
     ...get(Q), ...get(v.r), ...get(K), ...MUL, ...ADD, ...set(xp[0]),
     ...rows.slice(1).flatMap((r) => [...get(xp[r - 1]), ...get(K), ...ADD, ...set(xp[r])]),
     ...get(xp[0]), ...get(K), ...ADD, ...set(v.xend),
-    ...get(W), ...get(v.g), ...get(K), ...MUL, ...ADD, ...set(v.wp0),
-    ...get(v.wp0), ...get(v.gs), ...ADD, ...set(v.wp1),
-    ...LOOP, // 4 of k at a time
-    ...get(v.wp0), ...v128Load(0), ...set(v.w0),
-    ...get(v.wp1), ...v128Load(0), ...set(v.w1),
-    ...rows.flatMap((r) => [...d.load(v, xp[r]), ...d.step(v, v.w0, cell(r, 0)), ...d.step(v, v.w1, cell(r, 1))]),
-    ...xp.flatMap((p) => [...get(p), ...i32(4), ...ADD, ...set(p)]),
-    ...get(v.wp0), ...i32(16), ...ADD, ...set(v.wp0),
-    ...get(v.wp1), ...i32(16), ...ADD, ...set(v.wp1),
-    ...get(xp[0]), ...get(v.xend), ...LT_U, ...brIf(0),
-    ...END,
+    // the block of 16 columns these 8 are in (16·k bytes each), and their half of its lines
+    ...get(W), ...get(v.g), ...i32(-16), ...I32_AND, ...get(K), ...MUL, ...ADD, ...get(v.g), ...i32(8), ...I32_AND, ...i32(2), ...SHL, ...ADD, ...set(v.wp),
+    ...overK, // 4 of k at a time
     // scaled back: f32(Σ − zp·Σw) · (xs · ws[j]); w0, w1 hold zp·Σw
     ...get(WS), ...get(v.g), ...i32(2), ...SHL, ...ADD, ...set(v.wsp),
     ...get(SUMS), ...get(v.g), ...i32(2), ...SHL, ...ADD, ...set(v.sp),
@@ -808,18 +857,45 @@ const qlinear8Body = (kernel: Int8Kernel) => {
   const groups = [0, 1, 2, 3];
   const { at: v, decl } = frame(
     10,
-    ['r', 'xrow', 'orow', 'j', 'xp', 'xend', 'wp0', 'wp1', 'wp2', 'wp3', 'gs', 'zp', 'wsp', 'sp'],
+    ['r', 'xrow', 'orow', 'j', 'xp', 'xend', 'xpairs', 'wp', 'zp', 'wsp', 'sp'],
     ['scale'],
-    [...groups.flatMap((g) => d.sums.map((s) => `${s}${g}`)), 'wv', ...d.inputs, 'vs', 'zv'],
+    [...groups.flatMap((g) => d.sums.map((s) => `${s}${g}`)), 'wv', 'wv2', ...d.inputs, 'vs', 'zv'],
   );
   const [X, ROWS, K, W, N, WS, SUMS, OUT, Q, ZPAT] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
   const cell = (g: number) => d.sums.map((s) => v[`${s}${g}`]);
-  const wps = [v.wp0, v.wp1, v.wp2, v.wp3];
+  const pair = pairOf2(d);
+  /** One step of k (4 of them): a line of the weights, the row's 4 inputs. */
+  const step = [
+    ...d.load(v, v.xp),
+    ...groups.flatMap((g) => [...get(v.wp), ...v128Load(16 * g), ...set(v.wv), ...d.step(v, v.wv, cell(g))]),
+    ...get(v.wp), ...i32(64), ...ADD, ...set(v.wp),
+    ...get(v.xp), ...i32(4), ...ADD, ...set(v.xp),
+  ];
+  /** The loop over k: by pairs of steps while there are two ('extmul2'), then a last one if k / 4 is odd. */
+  const overK = pair
+    ? [
+        ...get(v.xp), ...get(K), ...i32(-8), ...I32_AND, ...ADD, ...set(v.xpairs),
+        ...BLOCK, ...LOOP,
+        ...get(v.xp), ...get(v.xpairs), ...GE_U, ...brIf(1),
+        ...pair.load(v, v.xp),
+        ...groups.flatMap((g) => [
+          ...get(v.wp), ...v128Load(16 * g), ...set(v.wv),
+          ...get(v.wp), ...v128Load(64 + 16 * g), ...set(v.wv2),
+          ...pair.step(v, v.wv, v.wv2, cell(g)),
+        ]),
+        ...get(v.wp), ...i32(128), ...ADD, ...set(v.wp),
+        ...get(v.xp), ...i32(8), ...ADD, ...set(v.xp),
+        ...br(0), ...END, ...END,
+        ...BLOCK,
+        ...get(v.xp), ...get(v.xend), ...GE_U, ...brIf(0),
+        ...step,
+        ...END,
+      ]
+    : [...LOOP, ...step, ...get(v.xp), ...get(v.xend), ...LT_U, ...brIf(0), ...END];
   return [
     ...decl,
     ...get(X), ...get(ROWS), ...get(K), ...MUL, ...get(Q), ...get(ZPAT), CALL, QUANT8, ...set(v.scale),
     ...get(ZPAT), ...I32_LOAD, ...(biased(kernel) ? [...i32(128), ...I32_SUB] : []), ...set(v.zp),
-    ...get(K), ...i32(2), ...SHL, ...set(v.gs),
     ...d.init(v),
     ...get(v.scale), ...F32X4_SPLAT, ...set(v.vs),
     ...get(v.zp), ...I32X4_SPLAT, ...set(v.zv),
@@ -834,20 +910,8 @@ const qlinear8Body = (kernel: Int8Kernel) => {
     ...get(v.j), ...get(N), ...GE_U, ...brIf(1),
     ...groups.flatMap((g) => cell(g).flatMap((a) => [...V128_ZERO, ...set(a)])),
     ...get(v.xrow), ...set(v.xp),
-    ...get(W), ...get(v.j), ...get(K), ...MUL, ...ADD, ...set(v.wp0),
-    ...get(v.wp0), ...get(v.gs), ...ADD, ...set(v.wp1),
-    ...get(v.wp1), ...get(v.gs), ...ADD, ...set(v.wp2),
-    ...get(v.wp2), ...get(v.gs), ...ADD, ...set(v.wp3),
-    ...LOOP, // 4 of k at a time
-    ...d.load(v, v.xp),
-    ...groups.flatMap((g) => [
-      ...get(wps[g]), ...v128Load(0), ...set(v.wv),
-      ...d.step(v, v.wv, cell(g)),
-      ...get(wps[g]), ...i32(16), ...ADD, ...set(wps[g]),
-    ]),
-    ...get(v.xp), ...i32(4), ...ADD, ...set(v.xp),
-    ...get(v.xp), ...get(v.xend), ...LT_U, ...brIf(0),
-    ...END,
+    ...get(W), ...get(v.j), ...get(K), ...MUL, ...ADD, ...set(v.wp),
+    ...overK, // 4 of k at a time: one line of the weights
     ...get(WS), ...get(v.j), ...i32(2), ...SHL, ...ADD, ...set(v.wsp),
     ...get(SUMS), ...get(v.j), ...i32(2), ...SHL, ...ADD, ...set(v.sp),
     ...groups.flatMap((g) => [
@@ -952,7 +1016,7 @@ function signedDot(): boolean {
 }
 
 let best: { plain: Int8Kernel; relaxed: Int8Kernel | null; signed: boolean } | null = null;
-const probed = () => (best ??= { plain: onArm() ? 'extmul' : 'dot16', signed: RELAXED_SIMD && signedDot(), relaxed: !RELAXED_SIMD ? null : signedDot() ? 'rdot8' : 'rdot7' });
+const probed = () => (best ??= { plain: onArm() ? 'extmul2' : 'dot16', signed: RELAXED_SIMD && signedDot(), relaxed: !RELAXED_SIMD ? null : signedDot() ? 'rdot8' : 'rdot7' });
 
 /** The fastest int8 kernel of this browser and CPU; with `relaxed` false, the fastest without relaxed SIMD. */
 export function bestInt8Kernel(relaxed = true): Int8Kernel {
@@ -962,7 +1026,7 @@ export function bestInt8Kernel(relaxed = true): Int8Kernel {
 
 /** Whether `kernel` gives the right sums here: the relaxed ones need relaxed SIMD, 'rdot8' a signed dot product. */
 export function runsInt8Kernel(kernel: Int8Kernel): boolean {
-  return kernel === 'dot16' || kernel === 'extmul' || (RELAXED_SIMD && (kernel === 'rdot7' || probed().signed));
+  return kernel === 'dot16' || kernel === 'extmul' || kernel === 'extmul2' || (RELAXED_SIMD && (kernel === 'rdot7' || probed().signed));
 }
 
 const compiled = new Map<string, WebAssembly.Module>();
@@ -1031,10 +1095,11 @@ export function useRelaxedSimd(on: boolean): void {
 
 /**
  * The kernel for an arena of these int8 weights: `kernel` (default: this worker's), but not
- * 'rdot8' if a weight is −128 (see above: 'rdot7' then, which takes any weight).
+ * 'rdot8' or 'extmul2' if a weight is −128 (see above: 'rdot7' or 'extmul' then, which take
+ * any weight).
  */
 export function int8KernelFor(weights: Int8Array[], kernel: Int8Kernel = defaultInt8Kernel()): Int8Kernel {
-  return kernel === 'rdot8' && weights.some((w) => w.includes(-128)) ? 'rdot7' : kernel;
+  return anyWeights(kernel) !== kernel && weights.some((w) => w.includes(-128)) ? anyWeights(kernel) : kernel;
 }
 
 /** Sizes of an arena's scratch space. */
@@ -1169,24 +1234,27 @@ export class SimdArena {
 
   /**
    * `w` (k × n int8, row-major, as ONNX stores a MatMul's B) laid out for the int8 kernel, in
-   * the arena: per group of 4 columns, per 4 rows, 16 bytes; for 'dot16' the (row, row + 1)
-   * pairs of the 4 columns then the (row + 2, row + 3) pairs, for the byte kernels each
-   * column's 4 rows in turn.
+   * the arena. For 'dot16': per group of 4 columns, per 4 rows, 16 bytes: the (row, row + 1)
+   * pairs of the 4 columns then the (row + 2, row + 3) pairs. For the byte kernels: per block
+   * of 16 columns, per 4 rows, 64 bytes: each column's 4 rows in turn.
    */
   packInt8(w: Int8Array, k: number, n: number): Int8Array {
     if (k % 4 || n % 16) throw new Error('simd: int8 weights need k % 4 == 0 and n % 16 == 0');
     const out = this.allocInt8(k * n);
     let at = 0;
+    if (this.runQgemm8) {
+      for (let b = 0; b < n; b += 16)
+        for (let r = 0; r < k; r += 4)
+          for (let c = b; c < b + 16; c++) for (let rr = r; rr < r + 4; rr++) out[at++] = w[rr * n + c];
+      return out;
+    }
     for (let g = 0; g < n; g += 4)
       for (let r = 0; r < k; r += 4)
-        if (this.runQgemm8)
-          for (let c = g; c < g + 4; c++) for (let rr = r; rr < r + 4; rr++) out[at++] = w[rr * n + c];
-        else
-          for (const rr of [r, r + 2])
-            for (let c = g; c < g + 4; c++) {
-              out[at++] = w[rr * n + c];
-              out[at++] = w[(rr + 1) * n + c];
-            }
+        for (const rr of [r, r + 2])
+          for (let c = g; c < g + 4; c++) {
+            out[at++] = w[rr * n + c];
+            out[at++] = w[(rr + 1) * n + c];
+          }
     return out;
   }
 

@@ -191,7 +191,7 @@ describe('SimdArena qgemm and quant16 (the prefill’s int8 MatMuls)', () => {
 });
 
 /** The byte kernels this machine can run: 'rdot8' only where its dot product is exact (ARM). */
-const BYTE_KERNELS: Int8Kernel[] = ['extmul', ...(RELAXED_SIMD ? (['rdot7'] as const) : []), ...(bestInt8Kernel() === 'rdot8' ? (['rdot8'] as const) : [])];
+const BYTE_KERNELS: Int8Kernel[] = ['extmul', 'extmul2', ...(RELAXED_SIMD ? (['rdot7'] as const) : []), ...(bestInt8Kernel() === 'rdot8' ? (['rdot8'] as const) : [])];
 
 /** The same int8 product in two arenas, 'dot16' and another kernel: weights, scales and inputs alike. */
 function pair(k: number, n: number, rows: number, other: Int8Kernel, shared = false) {
@@ -210,22 +210,24 @@ function pair(k: number, n: number, rows: number, other: Int8Kernel, shared = fa
 
 describe('Which int8 kernel runs', () => {
   it('is one this machine has, relaxed SIMD or not', () => {
-    expect(['extmul', 'dot16']).toContain(bestInt8Kernel(false));
-    expect(RELAXED_SIMD ? ['rdot7', 'rdot8'] : ['extmul', 'dot16']).toContain(bestInt8Kernel());
+    expect(['extmul2', 'dot16']).toContain(bestInt8Kernel(false));
+    expect(RELAXED_SIMD ? ['rdot7', 'rdot8'] : ['extmul2', 'dot16']).toContain(bestInt8Kernel());
     expect(new SimdArena(64).kernel).toBe(bestInt8Kernel());
   });
 
-  it('is not rdot8 for weights of -128, which its sums may not hold', () => {
+  it('is not rdot8 or extmul2 for weights of -128, which their sums may not hold', () => {
     const fine = Int8Array.of(-127, 0, 127);
-    expect(int8KernelFor([fine, fine], 'rdot8')).toBe('rdot8');
-    expect(int8KernelFor([fine, Int8Array.of(5, -128)], 'rdot8')).toBe('rdot7');
+    for (const [kernel, other] of [['rdot8', 'rdot7'], ['extmul2', 'extmul']] as const) {
+      expect(int8KernelFor([fine, fine], kernel)).toBe(kernel);
+      expect(int8KernelFor([fine, Int8Array.of(5, -128)], kernel)).toBe(other);
+    }
     for (const kernel of ['dot16', 'extmul', 'rdot7'] as const) expect(int8KernelFor([Int8Array.of(-128)], kernel)).toBe(kernel);
   });
 });
 
 describe.each(BYTE_KERNELS)('The int8 kernel %s', (kernel) => {
   it('gives the first kernel’s results bit for bit (qlinear: one row or a few)', () => {
-    for (const [k, n, rows] of [[768, 2304, 1], [768, 1280, 2], [2048, 768, 3], [3072, 768, 1], [16, 16, 1]]) {
+    for (const [k, n, rows] of [[768, 2304, 1], [768, 1280, 2], [2048, 768, 3], [3072, 768, 1], [16, 16, 1], [20, 32, 4], [4, 16, 4]]) {
       const { plain, bytes } = pair(k, n, rows, kernel);
       plain.arena.qlinear(plain.x, rows, plain.L, plain.out);
       bytes.arena.qlinear(bytes.x, rows, bytes.L, bytes.out);
@@ -234,7 +236,7 @@ describe.each(BYTE_KERNELS)('The int8 kernel %s', (kernel) => {
   });
 
   it('gives the first kernel’s results bit for bit (quantRows and qgemm, padding rows included)', () => {
-    for (const [k, n, rows] of [[768, 1280, 17], [3072, 768, 8], [768, 6144, 4], [64, 208, 5]]) {
+    for (const [k, n, rows] of [[768, 1280, 17], [3072, 768, 8], [768, 6144, 4], [64, 208, 5], [12, 48, 4], [20, 32, 8], [4, 16, 4]]) {
       const padded = Math.ceil(rows / 4) * 4;
       const { plain, bytes } = pair(k, n, padded, kernel);
       const [a, b] = [plain, bytes].map((m) => {
@@ -272,13 +274,13 @@ describe.each(BYTE_KERNELS)('The int8 kernel %s', (kernel) => {
 });
 
 describe('qgemm on several threads (pool.ts)', () => {
-  it('splits the columns in multiples of 8 that cover them all', () => {
+  it('splits the columns in multiples of 16 that cover them all', () => {
     for (const [n, threads] of [[768, 4], [1280, 3], [6144, 6], [208, 4]]) {
       const parts = Array.from({ length: threads }, (_, i) => columns(n, threads, i));
       expect(parts[0][0]).toBe(0);
       expect(parts[threads - 1][1]).toBe(n);
       parts.forEach(([from, to], i) => {
-        expect(from % 8).toBe(0);
+        expect(from % 16).toBe(0);
         if (i) expect(from).toBe(parts[i - 1][1]);
         expect(to - from).toBeGreaterThan(0);
       });

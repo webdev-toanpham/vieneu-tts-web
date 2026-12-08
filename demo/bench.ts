@@ -9,7 +9,7 @@
 //   ?cache=name  with ?local: cache them, in Cache API bucket bench-<name>
 //   ?prefill=worker|local   where the prompts are read (default: by the device's memory)
 //   ?relaxed=0   the plain kernels, as in browsers without relaxed SIMD
-//   ?kernel=dot16|extmul|rdot7|rdot8   that int8 kernel, if it runs here (default: the fastest), to compare
+//   ?kernel=dot16|extmul|extmul2|rdot7|rdot8   that int8 kernel, if it runs here (default: the fastest), to compare
 //   ?realtime    in step with playback (SynthesizeOptions.realtime), as a page playing the speech asks
 //   ?minutes=10  a battery test: sentence after sentence until that many minutes of speech, each
 //                given the time it takes to play. Note the battery before and after (Chrome
@@ -78,7 +78,7 @@ const log = (s: string) => {
   save(saved);
 };
 
-const kernel = (['dot16', 'extmul', 'rdot7', 'rdot8'] as const).find((k) => k === params.get('kernel')) as Int8Kernel | undefined;
+const kernel = (['dot16', 'extmul', 'extmul2', 'rdot7', 'rdot8'] as const).find((k) => k === params.get('kernel')) as Int8Kernel | undefined;
 const info = {
   ua: navigator.userAgent,
   cores: navigator.hardwareConcurrency,

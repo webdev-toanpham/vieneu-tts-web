@@ -28,9 +28,9 @@ export interface HelperInit {
   threads: number;
 }
 
-/** Columns [from, to) of n that thread `i` of `threads` takes: multiples of 8 (the kernels' step). */
+/** Columns [from, to) of n that thread `i` of `threads` takes: multiples of 16 (the byte kernels' blocks of weights). */
 export function columns(n: number, threads: number, i: number): [number, number] {
-  const cut = (j: number) => (j >= threads ? n : Math.floor((n * j) / threads / 8) * 8);
+  const cut = (j: number) => (j >= threads ? n : Math.floor((n * j) / threads / 16) * 16);
   return [cut(i), cut(i + 1)];
 }
 
