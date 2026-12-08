@@ -1,7 +1,7 @@
 // The acoustic decoder (vieneu_acoustic_cached.onnx) run here rather than in ONNX Runtime.
 // It is one transformer layer, run 16 times a frame on one token (two for the first), and
 // ONNX Runtime spends as much on each run's overhead and its int8 kernels as on the work;
-// simd.ts qgemv does the int8 products ~3× faster on one thread.
+// simd.ts's kernels do the int8 products 3–10× faster on one thread.
 //
 // The same computation as the graph, step for step (layers.ts for the pieces):
 //   x = token + position embedding (17 learned slots)
@@ -12,7 +12,7 @@
 
 import { f, floats, int8Linear, int8s, packLinear, rmsNorm, type Int8Weights, type Linear } from './layers';
 import { readNodes, readTensors } from './onnx';
-import { SimdArena } from './simd';
+import { SimdArena, int8KernelFor } from './simd';
 
 export { quantize } from './layers';
 
@@ -89,11 +89,12 @@ export class AcousticDecoder {
     if (!posName) throw new Error('acoustic: no position embedding');
 
     const ff = gate.n;
-    const scales = 2 * (qkv.n + o.n + 2 * ff + down.n); // and the column sums (relaxed SIMD)
+    const scales = 2 * (qkv.n + o.n + 2 * ff + down.n); // and the column sums (the byte kernels)
     const scratch = 2 * H + 2 * H + 6 * H + 2 * H + 4 * ff + 2 * ff;
     const arena = new SimdArena(qkv.k * qkv.n + o.k * o.n + gate.k * 2 * ff + down.k * down.n + (scales + scratch) * 4 + 16 * 16, {
       maxK: Math.max(H, ff),
       maxN: Math.max(qkv.n, 2 * ff),
+      kernel: int8KernelFor([qkv, o, gate, up, down].map((m) => m.w)),
     });
     return new AcousticDecoder(
       arena,

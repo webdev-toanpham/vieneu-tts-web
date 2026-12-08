@@ -9,8 +9,14 @@
 //   ?cache=name  with ?local: cache them, in Cache API bucket bench-<name>
 //   ?prefill=worker|local   where the prompts are read (default: by the device's memory)
 //   ?relaxed=0   the plain kernels, as in browsers without relaxed SIMD
+//   ?kernel=dot16|extmul|extmul2|rdot7|rdot8   that int8 kernel, if it runs here (default: the fastest), to compare
+//   ?realtime    in step with playback (SynthesizeOptions.realtime), as a page playing the speech asks
+//   ?minutes=10  a battery test: sentence after sentence until that many minutes of speech, each
+//                given the time it takes to play. Note the battery before and after (Chrome
+//                reads it itself), with and without ?realtime.
+//   ?report=URL  each result is also POSTed there (a collector on the computer, for a phone's)
 import { MODEL_FILES, VieneuTTS, supportIssue, type ModelFileName, type SpeechStats } from '../src/index';
-import { RELAXED_SIMD } from '../src/simd';
+import { RELAXED_SIMD, bestInt8Kernel, type Int8Kernel } from '../src/simd';
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const out = $<HTMLPreElement>('out');
@@ -18,7 +24,10 @@ const rows = $<HTMLTableSectionElement>('rows');
 const run = $<HTMLButtonElement>('run');
 const threadsSelect = $<HTMLSelectElement>('threads');
 const lengthSelect = $<HTMLSelectElement>('length');
+const minutesSelect = $<HTMLSelectElement>('minutes');
+const realtimeBox = $<HTMLInputElement>('realtime');
 const params = new URLSearchParams(location.search);
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 const TEXTS: Record<string, string> = {
   short: 'Xin chào các bạn, hôm nay trời đẹp quá.',
@@ -31,6 +40,10 @@ const TEXTS: Record<string, string> = {
 interface Config {
   threads: string;
   length: string;
+  /** In step with playback. */
+  realtime: boolean;
+  /** Minutes of speech of a battery test (0: one sentence, timed). */
+  minutes: number;
 }
 type Result = Config & Record<string, unknown>;
 
@@ -65,13 +78,26 @@ const log = (s: string) => {
   save(saved);
 };
 
-const info = { ua: navigator.userAgent, cores: navigator.hardwareConcurrency, memoryGB: (navigator as { deviceMemory?: number }).deviceMemory, issue: supportIssue(), isolated: crossOriginIsolated, relaxedSimd: RELAXED_SIMD };
+const kernel = (['dot16', 'extmul', 'extmul2', 'rdot7', 'rdot8'] as const).find((k) => k === params.get('kernel')) as Int8Kernel | undefined;
+const info = {
+  ua: navigator.userAgent,
+  cores: navigator.hardwareConcurrency,
+  memoryGB: (navigator as { deviceMemory?: number }).deviceMemory,
+  issue: supportIssue(),
+  isolated: crossOriginIsolated,
+  relaxedSimd: RELAXED_SIMD,
+  int8Kernel: bestInt8Kernel(params.get('relaxed') !== '0'),
+};
 
 function addRow(r: Result) {
   const f = r.frameMs as Record<string, number> | undefined;
+  const b = r.battery as { from: number; to: number; charging: boolean } | undefined;
+  const what = `${r.length}${r.realtime ? ', theo nhịp phát' : ''}`;
   const cells = r.error
-    ? [r.threads, r.length, '–', '–', String(r.error), '–']
-    : [r.threads, r.length, r.rtf, `${((r.firstAudioMs as number) / 1000).toFixed(1)} s`, `${f?.acoustic} / ${f?.logits} / ${f?.backbone} / ${f?.codec}`, r.memoryMB ?? '–'];
+    ? [r.threads, what, '–', '–', String(r.error), '–', '–']
+    : r.minutes
+      ? [r.threads, what, r.rtf, '–', `${r.speechMin} phút giọng trong ${r.wallMin} phút` + (b ? `; pin ${Math.round(b.from * 100)}% → ${Math.round(b.to * 100)}%${b.charging ? ' (đang sạc!)' : ''}` : ''), r.cpu ?? '–', '–']
+      : [r.threads, what, r.rtf, `${((r.firstAudioMs as number) / 1000).toFixed(1)} s`, `${f?.acoustic} / ${f?.logits} / ${f?.backbone} / ${f?.codec}`, r.cpu ?? '–', r.memoryMB ?? '–'];
   const tr = rows.insertRow();
   for (const c of cells) tr.insertCell().textContent = String(c);
 }
@@ -99,6 +125,59 @@ async function memoryMB(): Promise<number | undefined> {
   }
 }
 
+/**
+ * Seconds of processor time (all threads) a sentence took, at most: the frames' thread, the
+ * codec's, and the prompts' threads (which wait for one another at times). What the battery
+ * pays for, with the screen.
+ */
+function cpuSeconds(stats: SpeechStats, threads: number | undefined): number {
+  const coarse = matchMedia('(pointer: coarse)').matches;
+  const prompts = crossOriginIsolated ? (threads ?? (coarse ? 2 : Math.min(4, (navigator.hardwareConcurrency || 2) - 1))) : 1;
+  return (stats.acousticMs + stats.logitsMs + stats.backboneMs + stats.codecMs + stats.prefillWorkMs * prompts) / 1000;
+}
+
+interface Battery {
+  level: number;
+  charging: boolean;
+}
+
+/**
+ * The battery test: `text` again and again until `minutes` of speech, each sentence given
+ * the time it takes to play before the next (as a page reading aloud). Keeps the screen on.
+ */
+async function soak(tts: VieneuTTS, text: string, config: Config, threads: number | undefined): Promise<Result> {
+  const nav = navigator as Navigator & { getBattery?: () => Promise<Battery>; wakeLock?: { request(type: 'screen'): Promise<{ release(): Promise<void> }> } };
+  const battery = await nav.getBattery?.().catch(() => undefined);
+  const from = battery?.level;
+  const lock = await nav.wakeLock?.request('screen').catch(() => undefined);
+  const t0 = performance.now();
+  let [speech, work, cpu, sentences] = [0, 0, 0, 0];
+  try {
+    while (speech < config.minutes * 60) {
+      let first = 0;
+      const { audio, sampleRate, stats } = await tts.synthesize(text, { realtime: config.realtime, onAudio: () => (first ||= performance.now()) });
+      const seconds = audio.length / sampleRate;
+      await sleep(Math.max(0, first + seconds * 1000 - performance.now()));
+      speech += seconds;
+      work += (stats.ms - stats.idleMs) / 1000;
+      cpu += cpuSeconds(stats, threads);
+      sentences++;
+      run.textContent = `Pin: ${(speech / 60).toFixed(1)}/${config.minutes} phút`;
+    }
+  } finally {
+    await lock?.release().catch(() => undefined);
+  }
+  return {
+    ...config,
+    sentences,
+    speechMin: +(speech / 60).toFixed(1),
+    wallMin: +((performance.now() - t0) / 60000).toFixed(1),
+    rtf: +(work / speech).toFixed(2),
+    cpu: +(cpu / speech).toFixed(2),
+    battery: battery && from !== undefined ? { from, to: battery.level, charging: battery.charging } : undefined,
+  };
+}
+
 async function bench(config: Config): Promise<Result> {
   const threads = config.threads === 'auto' ? undefined : Number(config.threads);
   const text = TEXTS[config.length];
@@ -110,6 +189,7 @@ async function bench(config: Config): Promise<Result> {
     threads,
     prefillWorker: params.has('prefill') ? params.get('prefill') === 'worker' : undefined,
     relaxedSimd: params.get('relaxed') !== '0',
+    int8Kernel: kernel,
     files,
     cacheName: files && !params.has('cache') ? null : files ? `bench-${params.get('cache')}` : undefined,
     onProgress: ({ loaded, total }) => (run.textContent = `Đang tải ${Math.floor((loaded / total) * 100)}%`),
@@ -122,8 +202,9 @@ async function bench(config: Config): Promise<Result> {
     run.textContent = 'Đang đo…';
     // A short sentence first: the first run of each graph is slower.
     await tts.synthesize('Xin chào.');
+    if (config.minutes) return await soak(tts, text, config, threads);
     t = performance.now();
-    const { audio, sampleRate, stats } = await tts.synthesize(text);
+    const { audio, sampleRate, stats } = await tts.synthesize(text, { realtime: config.realtime });
     const seconds = audio.length / sampleRate;
     const perFrame = (k: keyof SpeechStats) => +(stats[k] / stats.frames).toFixed(1);
     return {
@@ -131,9 +212,13 @@ async function bench(config: Config): Promise<Result> {
       loadMs,
       audioS: +seconds.toFixed(1),
       ms: Math.round(stats.ms),
-      rtf: +(stats.ms / 1000 / seconds).toFixed(2),
+      idleMs: Math.round(stats.idleMs),
+      // the device's own speed: the waits for the playback (realtime) left out
+      rtf: +((stats.ms - stats.idleMs) / 1000 / seconds).toFixed(2),
+      cpu: +(cpuSeconds(stats, threads) / seconds).toFixed(2),
       firstAudioMs: Math.round(stats.firstAudioMs),
       prefillMs: Math.round(stats.prefillMs),
+      prefillWorkMs: Math.round(stats.prefillWorkMs),
       frames: stats.frames,
       maxFrames: stats.maxFrames,
       frameMs: { acoustic: perFrame('acousticMs'), logits: perFrame('logitsMs'), backbone: perFrame('backboneMs'), codec: perFrame('codecMs') },
@@ -158,6 +243,8 @@ async function runOnce(config: Config): Promise<void> {
   save(saved);
   log(JSON.stringify(result));
   addRow(result);
+  const report = params.get('report');
+  if (report) navigator.sendBeacon(report, JSON.stringify({ info, kernel, result }));
 }
 
 // ── Controls ──────────────────────────────────────────────────────────────────────────
@@ -167,8 +254,15 @@ for (const [select, name] of [
   [lengthSelect, 'length'],
 ] as const)
   if (params.get(name)) select.value = params.get(name)!;
+const minutes = params.get('minutes');
+if (minutes) {
+  // any number of minutes can be asked for in the address
+  if (![...minutesSelect.options].some((o) => o.value === minutes)) minutesSelect.add(new Option(`${minutes} phút`, minutes));
+  minutesSelect.value = minutes;
+}
+realtimeBox.checked = params.has('realtime');
 
-const chosen = (): Config => ({ threads: threadsSelect.value, length: lengthSelect.value });
+const chosen = (): Config => ({ threads: threadsSelect.value, length: lengthSelect.value, realtime: realtimeBox.checked, minutes: Number(minutesSelect.value) || 0 });
 
 // A run starts from a fresh page: nothing of an earlier model left in memory.
 run.onclick = () => {
@@ -176,6 +270,10 @@ run.onclick = () => {
   const c = chosen();
   next.set('threads', c.threads);
   next.set('length', c.length);
+  if (c.realtime) next.set('realtime', '');
+  else next.delete('realtime');
+  if (c.minutes) next.set('minutes', String(c.minutes));
+  else next.delete('minutes');
   next.set('run', '');
   location.search = next.toString();
 };

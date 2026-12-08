@@ -44,9 +44,11 @@ speak.onclick = async () => {
   const started = performance.now();
   let firstAt = 0;
   try {
-    const { audio: samples, sampleRate } = await tts.synthesize(text.value, {
+    const { audio: samples, sampleRate, stats } = await tts.synthesize(text.value, {
       voice: voice.value,
       signal: controller.signal,
+      // Played as it is generated: no faster than it plays, which spares the battery.
+      realtime: true,
       onEstimate: (e) => player.expect(e),
       onAudio: (piece) => {
         if (!firstAt) {
@@ -58,13 +60,16 @@ speak.onclick = async () => {
     });
     player.end();
     const seconds = samples.length / sampleRate;
-    const took = (performance.now() - started) / 1000;
+    // The device's own time: without the waits for the playback.
+    const took = (stats.ms - stats.idleMs) / 1000;
     status.textContent =
-      `${seconds.toFixed(1)} s âm thanh, tạo trong ${took.toFixed(1)} s (×${(seconds / took).toFixed(1)} thời gian thực); ` +
-      `bắt đầu đọc sau ${((firstAt - started) / 1000).toFixed(1)} s.`;
+      `${seconds.toFixed(1)} s âm thanh, máy tạo mất ${took.toFixed(1)} s (×${(seconds / took).toFixed(1)} thời gian thực)` +
+      (stats.idleMs > 500 ? `, nghỉ ${(stats.idleMs / 1000).toFixed(1)} s theo nhịp phát` : '') +
+      `; bắt đầu đọc sau ${((firstAt - started) / 1000).toFixed(1)} s.`;
     URL.revokeObjectURL(audio.src);
     audio.src = URL.createObjectURL(toWav(samples, sampleRate)); // to play again or download
   } catch (err) {
+    player.end(); // nothing more is coming: what there is plays out, then the audio output rests
     status.textContent = err instanceof DOMException && err.name === 'AbortError' ? 'Đã dừng.' : `Lỗi: ${String(err)}`;
   } finally {
     progress.hidden = true;

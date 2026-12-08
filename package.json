@@ -1,6 +1,6 @@
 {
   "name": "vieneu-tts-web",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "VieNeu-TTS v3 Turbo, Vietnamese text-to-speech, running in the browser: no server, its own WebAssembly SIMD kernels + sea-g2p in WebAssembly.",
   "author": "ToanPham",
   "license": "Apache-2.0",
