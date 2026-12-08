@@ -1,7 +1,7 @@
 // The page side: starts the worker, hands it sentences, and passes on download progress.
 
 import { CACHE_NAME, type ModelFileName } from './files';
-import type { OrtWasmPaths, Request, Response, SpeechStats } from './protocol';
+import { REALTIME_LEAD, type OrtWasmPaths, type Request, type Response, type SpeechStats } from './protocol';
 import type { Int8Kernel } from './simd';
 import { DEFAULT_VOICE } from './voices';
 import { joinAudio } from './wav';
@@ -22,7 +22,7 @@ export interface VieneuOptions {
    */
   prefillWorker?: boolean;
   /**
-   * Relaxed SIMD where the browser has it (Chrome): ~1.6× faster. `false` runs the kernels of
+   * Relaxed SIMD where the browser has it (Chrome): ~1.5× faster. `false` runs the kernels of
    * browsers without it (the same results for the int8 layers), to compare. Default: true.
    */
   relaxedSimd?: boolean;
@@ -57,12 +57,25 @@ export interface SynthesizeOptions {
    * caps). StreamPlayer buffers by it.
    */
   onEstimate?: (estimate: SpeechEstimate) => void;
+  /**
+   * For speech played while it is generated (`onAudio`, StreamPlayer): generate in step with
+   * the playback rather than as fast as the device can. Once the generation is 2 seconds of
+   * speech ahead of what has played (it plays in real time from its first piece), or the
+   * number of seconds given, it waits, frame by frame. The same work then spreads over the
+   * time the speech takes to play: less battery and heat on a phone, and nothing generated
+   * for nothing when the listener stops. A device slower than speech never waits. Not for
+   * speech wanted whole as soon as possible: the promise resolves about when the speech would
+   * end playing. Default: false.
+   */
+  realtime?: boolean | number;
 }
 
 /** A sentence's length before it is generated, in seconds (SynthesizeOptions.onEstimate). */
 export interface SpeechEstimate {
   seconds: number;
   maxSeconds: number;
+  /** With `realtime`: the seconds of speech the generation keeps ahead of the playback. */
+  lead?: number;
 }
 
 export interface Speech {
@@ -115,7 +128,7 @@ export class VieneuTTS {
   }
 
   /** Speech for `text`, read like VieNeu-TTS's server reads it (numbers, dates, pauses…). */
-  synthesize(text: string, { voice = DEFAULT_VOICE, signal, onAudio, onEstimate }: SynthesizeOptions = {}): Promise<Speech> {
+  synthesize(text: string, { voice = DEFAULT_VOICE, signal, onAudio, onEstimate, realtime = false }: SynthesizeOptions = {}): Promise<Speech> {
     if (signal?.aborted) return Promise.reject(abortError());
     let worker: Worker;
     try {
@@ -136,7 +149,8 @@ export class VieneuTTS {
         },
         { once: true },
       );
-      this.post(worker, { type: 'synth', id, text, voice });
+      const lead = realtime === true ? REALTIME_LEAD : realtime === false || !(realtime >= 0) ? undefined : realtime;
+      this.post(worker, { type: 'synth', id, text, voice, lead });
     });
   }
 
@@ -182,7 +196,7 @@ export class VieneuTTS {
     if (!job) return; // cancelled meanwhile
     if (msg.type === 'estimate') {
       try {
-        job.onEstimate?.({ seconds: msg.seconds, maxSeconds: msg.maxSeconds });
+        job.onEstimate?.({ seconds: msg.seconds, maxSeconds: msg.maxSeconds, ...(msg.lead === undefined ? {} : { lead: msg.lead }) });
       } catch (err) {
         reportError(err);
       }

@@ -4,7 +4,7 @@
 
 import { BackboneDecoder } from './backbone';
 import { useInt8Kernel } from './simd';
-import { buffersOf, prefillThreads, type PrefillRequest, type PrefillResponse, type Prefilled } from './prefill';
+import { buffersOf, cancelled, prefillThreads, type PrefillRequest, type PrefillResponse, type Prefilled } from './prefill';
 
 declare const self: DedicatedWorkerGlobalScope;
 
@@ -13,6 +13,21 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
 
 let backbone: BackboneDecoder | null = null;
 const isolated = () => !!(globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated;
+
+/** Lets a message that came meanwhile (a cancel) be handled. */
+const channel = new MessageChannel();
+const resumes: Array<() => void> = [];
+channel.port1.onmessage = () => resumes.shift()?.();
+const pause = () =>
+  new Promise<void>((resolve) => {
+    resumes.push(resolve);
+    channel.port2.postMessage(null);
+  });
+
+/** Goes up at each cancel: the runs asked before it stop. */
+let epoch = 0;
+/** One prompt at a time, in the order asked. */
+let queue: Promise<void> = Promise.resolve();
 
 self.onmessage = (e: MessageEvent<PrefillRequest>) => {
   const msg = e.data;
@@ -28,15 +43,30 @@ self.onmessage = (e: MessageEvent<PrefillRequest>) => {
     );
     return;
   }
-  // One prompt at a time, in order: each runs to its end before the next message.
-  const { id, embeds, length } = msg;
-  if (!backbone) return post({ type: 'error', id, message: 'prefill: not started' });
+  if (msg.type === 'cancel') {
+    epoch++;
+    return;
+  }
+  const asked = epoch;
+  queue = queue.then(() => run(msg.id, msg.embeds, msg.length, asked));
+};
+
+/** Reads a prompt, a layer at a time: a cancel sent meanwhile stops it there. */
+async function run(id: number, embeds: Float32Array, length: number, asked: number): Promise<void> {
   try {
+    if (!backbone) throw new Error('prefill: not started');
     const t = performance.now();
-    const hidden = backbone.prefill(embeds, length);
-    const p: Prefilled = { hidden, ...backbone.exportCache(length), length, ms: performance.now() - t };
-    post({ type: 'done', id, ...p }, buffersOf(p));
+    const steps = backbone.prefillSteps(embeds, length);
+    for (;;) {
+      if (asked !== epoch) throw cancelled();
+      const r = steps.next();
+      if (r.done) {
+        const p: Prefilled = { hidden: r.value, ...backbone.exportCache(length), length, ms: performance.now() - t };
+        return post({ type: 'done', id, ...p }, buffersOf(p));
+      }
+      await pause();
+    }
   } catch (err) {
     post({ type: 'error', id, message: message(err) });
   }
-};
+}

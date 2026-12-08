@@ -47,13 +47,23 @@ export interface Prefill {
   readonly parallel: boolean;
   /** Reads `length` positions of prompt embeddings (length × H floats, handed over). */
   run(embeds: Float32Array, length: number): Promise<Prefilled>;
+  /**
+   * Gives up the reads asked so far (their sentence was cancelled): each stops at its next
+   * layer and rejects, rather than work on to the end for nothing.
+   */
+  cancel(): void;
   /** Frees what it holds (its worker). */
   dispose(): void;
 }
 
+/** What a read given up rejects with. */
+export const cancelled = () => new Error('prefill: cancelled');
+
 /** The prefill in this worker, into `backbone`'s cache, a layer at a time with `pause()` in between. */
 export class LocalPrefill implements Prefill {
   readonly parallel = false;
+  /** Goes up at each cancel(): a read of an earlier one stops. */
+  private epoch = 0;
 
   constructor(
     private readonly backbone: BackboneDecoder,
@@ -63,13 +73,19 @@ export class LocalPrefill implements Prefill {
 
   async run(embeds: Float32Array, length: number): Promise<Prefilled> {
     const t = performance.now();
+    const epoch = this.epoch;
     const steps = this.backbone.prefillSteps(embeds, length);
     for (;;) {
       const r = steps.next();
       if (r.done) return { hidden: r.value, length, ms: performance.now() - t };
-      // Audio decoded meanwhile goes on to the page.
+      // Audio decoded meanwhile goes on to the page (and a cancel comes in).
       await this.pause();
+      if (epoch !== this.epoch) throw cancelled();
     }
+  }
+
+  cancel(): void {
+    this.epoch++;
   }
 
   dispose(): void {
@@ -91,8 +107,8 @@ export interface PrefillInit {
   kernel: Int8Kernel;
 }
 
-/** Model worker → prefill worker. */
-export type PrefillRequest = ({ type: 'init' } & PrefillInit) | { type: 'run'; id: number; embeds: Float32Array; length: number };
+/** Model worker → prefill worker. `cancel`: the runs asked before it. */
+export type PrefillRequest = ({ type: 'init' } & PrefillInit) | { type: 'run'; id: number; embeds: Float32Array; length: number } | { type: 'cancel' };
 
 /** Prefill worker → model worker. */
 export type PrefillResponse =
@@ -158,6 +174,12 @@ export class PrefillWorker implements Prefill {
       const msg: PrefillRequest = { type: 'run', id, embeds, length };
       this.worker.postMessage(msg, [embeds.buffer]);
     });
+  }
+
+  cancel(): void {
+    if (this.broken || !this.waiting.size) return;
+    const msg: PrefillRequest = { type: 'cancel' };
+    this.worker.postMessage(msg);
   }
 
   dispose(): void {

@@ -274,7 +274,7 @@ const VA = config.audio_vocab_size;
 
 /** Where a sentence's time goes: a stopwatch adding each lap to one of SpeechStats' totals. */
 class Laps {
-  readonly stats: SpeechStats = { ms: 0, firstAudioMs: 0, frames: 0, maxFrames: 0, prefillMs: 0, acousticMs: 0, logitsMs: 0, backboneMs: 0, codecMs: 0 };
+  readonly stats: SpeechStats = { ms: 0, idleMs: 0, firstAudioMs: 0, frames: 0, maxFrames: 0, prefillMs: 0, prefillWorkMs: 0, acousticMs: 0, logitsMs: 0, backboneMs: 0, codecMs: 0 };
   private readonly start = performance.now();
   private last = this.start;
 
@@ -296,6 +296,65 @@ class Laps {
   done(): SpeechStats {
     this.stats.ms = performance.now() - this.start;
     return this.stats;
+  }
+}
+
+// ── In step with playback ─────────────────────────────────────────────────────────────
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/**
+ * The work between a chunk's last frame and the next chunk's first audio, in seconds (its
+ * prompt read, if that is done here; its first frames; their decoding), as last measured: a
+ * sentence generated in step with its playback keeps this in hand on top of its lead, so
+ * that the lead is still there when the next chunk's audio comes.
+ */
+let chunkGap = 0;
+
+/**
+ * A sentence generated in step with its playback (Request.lead). Speech plays in real time
+ * from its first piece of audio, so frames further than the lead ahead of that are not
+ * needed yet. Generating them at once keeps the cores at full speed for audio that plays
+ * much later, or never if the listener stops; waiting, a frame at a time, spreads the same
+ * work over the time the speech takes to play: on a phone the cores stay cooler, and the
+ * work costs less energy (measured: ~15% less in Chrome on an M4, in bursts of seconds
+ * nothing less). A device slower than speech never gets ahead, and never waits.
+ */
+class Pace {
+  /** performance.now() of the sentence's first audio: where its playback starts. */
+  private from = 0;
+  /** Seconds of speech generated so far: frames, and the pauses between chunks. */
+  private generated = 0;
+  /** Time waited, ms (SpeechStats.idleMs). */
+  idleMs = 0;
+
+  constructor(readonly lead: number) {}
+
+  /** A piece of audio went out. */
+  heard(): void {
+    this.from ||= performance.now();
+  }
+
+  /** `seconds` more of speech are generated. */
+  add(seconds: number): void {
+    this.generated += seconds;
+  }
+
+  /** Waits while the next frame would be further ahead than wanted; true if it waited. */
+  async wait(check: () => void): Promise<boolean> {
+    const ahead = () => (this.generated - this.lead - chunkGap) * 1000 - (performance.now() - this.from);
+    if (!this.from || ahead() <= 0) return false;
+    const t = performance.now();
+    try {
+      // In steps: a cancel is seen within a fifth of a second.
+      for (let ms = ahead(); ms > 0; ms = ahead()) {
+        await sleep(Math.min(ms, 200));
+        check();
+      }
+    } finally {
+      this.idleMs += performance.now() - t;
+    }
+    return true;
   }
 }
 
@@ -363,14 +422,19 @@ async function generate(
   laps: Laps,
   queue: AudioQueue,
   onAudio: (audio: Float32Array) => void,
+  pace: Pace | null,
 ): Promise<void> {
   const { embedder } = voice;
   const { maxFrames } = p;
-  const pre = await p.prefilled;
+  const pre = await p.prefilled.catch((err: unknown) => {
+    check(); // given up because the sentence was cancelled: that, not the read's error
+    throw err;
+  });
   check();
   // Read in the prefill's worker: its cache comes over (else it is in place already).
   if (pre.keys && pre.values) m.backbone.start(pre.keys, pre.values, pre.length);
   const h = pre.hidden;
+  laps.stats.prefillWorkMs += pre.ms;
   laps.lap('prefillMs');
 
   const hist = Array.from({ length: NVQ }, () => new RepetitionWindow(SAMPLING.repetitionWindow));
@@ -403,6 +467,8 @@ async function generate(
 
   for (let f = 0; f < maxFrames; f++) {
     check();
+    // In step with the playback: not further ahead of it than asked.
+    if (pace && (await pace.wait(check))) laps.skip();
     // Audio decoded meanwhile goes on to the page now, not at the end of the chunk.
     if (queue.outstanding) await yieldToEvents();
     // One frame: the acoustic decoder reads the backbone's state plus <speech start>, then
@@ -435,6 +501,7 @@ async function generate(
     const eos = best === config.speech_generation_end_token_id;
     pending.push(codes);
     laps.stats.frames++;
+    pace?.add(1 / FRAME_RATE);
     laps.lap('logitsMs');
 
     if (!eos) {
@@ -452,7 +519,7 @@ async function generate(
 /**
  * A sentence, like the server's /v1/audio/speech: chunks joined by their pauses, handed to
  * `emit` piece by piece (~0.8 s each) as they are generated. `estimate` gets its likely and
- * longest length first, in seconds.
+ * longest length first, in seconds. With `pace`, in step with its playback.
  */
 async function speak(
   m: Model,
@@ -462,6 +529,7 @@ async function speak(
   laps: Laps,
   emit: (audio: Float32Array) => void,
   estimate: (seconds: number, maxSeconds: number) => void,
+  pace: Pace | null,
 ): Promise<void> {
   const voice = voiceFor(m, voiceName);
   const [chunks, gaps] = normalizeToChunks(text, m.g2p);
@@ -491,13 +559,29 @@ async function speak(
     prefilled.catch(() => undefined); // seen in turn (or not at all, if cancelled before)
     return { prefilled, pause: part.pause, maxFrames: part.maxFrames };
   };
+  const started = performance.now();
+  /** When the chunk before was generated, and the time waited for the playback by then (0: no chunk before). */
+  let generatedAt = 0;
+  let idleThen = 0;
   let next = nextPrompt();
   while (next) {
     const p = next;
+    const [since, idle, between] = [generatedAt || started, idleThen, generatedAt > 0];
+    let heard = false;
+    const onAudio = (audio: Float32Array) => {
+      // The work a chunk's start took (the waits for the playback are not work). The first
+      // chunk's counts until one between two chunks is measured: at most what that takes.
+      if (!heard && (between || !chunkGap)) chunkGap = (performance.now() - since - ((pace?.idleMs ?? 0) - idle)) / 1000;
+      heard = true;
+      joiner.push(audio);
+    };
     queue.then(() => joiner.startChunk(p.pause));
+    if (generatedAt) pace?.add(p.pause);
     // In its own worker, the prefill reads the next chunk's prompt while this one is generated.
     if (m.prefill.parallel) next = nextPrompt();
-    await generate(m, voice, p, check, laps, queue, (audio) => joiner.push(audio));
+    await generate(m, voice, p, check, laps, queue, onAudio, pace);
+    generatedAt = performance.now();
+    idleThen = pace?.idleMs ?? 0;
     // Here, it reads it while the codec finishes this one.
     if (!m.prefill.parallel) next = nextPrompt();
     queue.then(() => joiner.endChunk());
@@ -522,7 +606,11 @@ self.onmessage = (e: MessageEvent<Request>) => {
   if (msg.type === 'cancel') {
     const i = queue.findIndex((r) => r.id === msg.id);
     if (i >= 0) queue.splice(i, 1);
-    if (current?.id === msg.id) currentCancelled = true; // stops at the next frame
+    if (current?.id === msg.id) {
+      currentCancelled = true; // stops at the next frame
+      // And the prompt being read for it (its next chunk's) at the next layer, not at its end.
+      void model?.then((m) => m.prefill.cancel()).catch(() => undefined);
+    }
     return;
   }
   queue.push(msg);
@@ -541,19 +629,28 @@ async function drain(): Promise<void> {
       const m = await loadModel();
       check();
       const laps = new Laps();
-      // Pieces are copied, not transferred: the joiner still reads them.
-      await speak(
-        m,
-        req.text,
-        req.voice,
-        check,
-        laps,
-        (audio) => {
-          laps.audio();
-          post({ type: 'audio', id: req.id, audio });
-        },
-        (seconds, maxSeconds) => post({ type: 'estimate', id: req.id, seconds, maxSeconds }),
-      );
+      const pace = req.lead !== undefined && req.lead >= 0 ? new Pace(req.lead) : null;
+      try {
+        // Pieces are copied, not transferred: the joiner still reads them.
+        await speak(
+          m,
+          req.text,
+          req.voice,
+          check,
+          laps,
+          (audio) => {
+            laps.audio();
+            pace?.heard();
+            post({ type: 'audio', id: req.id, audio });
+          },
+          (seconds, maxSeconds) => post({ type: 'estimate', id: req.id, seconds, maxSeconds, lead: pace?.lead }),
+          pace,
+        );
+      } catch (err) {
+        m.prefill.cancel(); // the next chunk's prompt is not needed any more
+        throw err;
+      }
+      laps.stats.idleMs = pace?.idleMs ?? 0;
       post({ type: 'done', id: req.id, sampleRate: SAMPLE_RATE, stats: laps.done() });
     } catch (err) {
       if (!(err instanceof Cancelled)) post({ type: 'error', id: req.id, message: err instanceof Error ? err.message : String(err) });
