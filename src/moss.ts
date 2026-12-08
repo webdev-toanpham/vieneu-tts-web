@@ -3,6 +3,10 @@
 // (simd.ts sgemm); what this saves is the rest: attention only over the cache positions
 // that hold something (a chunk starts empty, ONNX Runtime attends to the whole window), no
 // 25 MB of state copied in and out at every call, and no per-node overhead (~3300 nodes).
+// The attention goes a few rows at a time, each block over the keys its rows can see: a
+// position sees one window of the cache, where all of a call's positions at once would be
+// scored against the window plus the whole call (a fifth more at the last stage, for
+// entries that are masked anyway).
 //
 // The same computation as the graph:
 //   codes (K × 16) → Σ over the 16 quantizers of out_proj(codebook[code]) → output_proj: K × 768
@@ -26,6 +30,8 @@ const FF = 1024;
 const LN_EPS = 1e-5;
 /** Samples (per channel, 48 kHz) of one frame of codes. */
 export const SAMPLES_PER_FRAME = 3840;
+/** New positions whose attention is computed at once (a multiple of 4): their scores stay in the cache. */
+const ATTENTION_ROWS = 16;
 
 const roundUp = (n: number, m: number) => Math.ceil(n / m) * m;
 
@@ -100,7 +106,7 @@ export class MossDecoder {
     this.h = arena.alloc(maxS * DIM);
     this.a = arena.alloc(maxS * DIM);
     this.qkv = arena.alloc(maxS * 3 * DIM);
-    this.scores = arena.alloc(maxS * maxCap);
+    this.scores = arena.alloc(ATTENTION_ROWS * maxCap);
     this.attn = arena.alloc(maxS * DIM);
     this.ff = arena.alloc(maxS * FF);
     this.out = arena.alloc(Math.max(maxS * maxOut, roundUp(maxFrames, 4) * 768));
@@ -162,7 +168,7 @@ export class MossDecoder {
     const cacheFloats = plan.reduce((s, p) => s + p.layers * 2 * (HEADS * HEAD * p.cap + 4), 0);
     const maxS = plan[plan.length - 1].rate * maxFrames;
     const maxCap = Math.max(...plan.map((p) => p.cap));
-    const scratchFloats = roundUp(maxFrames, 4) * 512 + maxS * (384 + DIM * 2 + 3 * DIM + maxCap + DIM + FF + 768) + roundUp(maxFrames, 4) * 768 + 16 * 10;
+    const scratchFloats = roundUp(maxFrames, 4) * 512 + maxS * (384 + DIM * 2 + 3 * DIM + DIM + FF + 768) + ATTENTION_ROWS * maxCap + roundUp(maxFrames, 4) * 768 + 16 * 10;
     const arena = new SimdArena((weightFloats + cacheFloats + scratchFloats) * 4 + 64);
     const inArena = (src: Float32Array) => {
       const dst = arena.alloc(src.length);
@@ -281,7 +287,6 @@ export class MossDecoder {
     const s = f(Math.sqrt(f(1 / f(Math.sqrt(HEAD)))));
     const { used, context, cap } = stage;
     const L = used + S;
-    const L16 = roundUp(L, 16);
 
     for (const layer of stage.layers) {
       layerNorm(h, S, layer.ln1, a);
@@ -308,15 +313,26 @@ export class MossDecoder {
         }
       }
       for (let hd = 0; hd < HEADS; hd++) {
-        arena.sgemm(S, HEAD, L16, qkv.subarray(hd * HEAD), 3 * DIM, layer.keys.subarray(hd * HEAD * cap), cap, scores, L16);
-        // Query i (position offset + i) sees keys used + i - context + 1 … used + i.
-        for (let i = 0; i < S; i++) {
-          const lo = Math.max(0, used + i - context + 1);
-          scores.fill(-Infinity, i * L16, i * L16 + lo);
-          scores.fill(-Infinity, i * L16 + used + i + 1, (i + 1) * L16);
+        const keys = layer.keys.subarray(hd * HEAD * cap);
+        const values = layer.values.subarray(hd * cap * HEAD);
+        // Query i (position offset + i) sees keys used + i - context + 1 … used + i: a block of
+        // rows is scored against the keys from its first row's window to its last row's own
+        // position. From a multiple of 16: the softmax adds each key on the lane it would have
+        // from key 0, and the results are those of all the keys at once, bit for bit.
+        for (let i0 = 0; i0 < S; i0 += ATTENTION_ROWS) {
+          const n = Math.min(ATTENTION_ROWS, S - i0);
+          const from = Math.floor(Math.max(0, used + i0 - context + 1) / 16) * 16;
+          const to = used + i0 + n;
+          const width = roundUp(to - from, 16);
+          arena.sgemm(n, HEAD, width, qkv.subarray(i0 * 3 * DIM + hd * HEAD), 3 * DIM, keys.subarray(from), cap, scores, width);
+          for (let r = 0; r < n; r++) {
+            const i = i0 + r;
+            scores.fill(-Infinity, r * width, r * width + Math.max(0, used + i - context + 1) - from);
+            scores.fill(-Infinity, r * width + used + i + 1 - from, (r + 1) * width);
+          }
+          arena.softmax(scores, n, width, width);
+          arena.sgemm(n, to - from, HEAD, scores, width, values.subarray(from * HEAD), HEAD, attn.subarray(i0 * DIM + hd * HEAD), DIM);
         }
-        arena.softmax(scores, S, L16, L16);
-        arena.sgemm(S, L, HEAD, scores, L16, layer.values.subarray(hd * cap * HEAD), HEAD, attn.subarray(hd * HEAD), DIM);
       }
       arena.sgemm(S, DIM, DIM, attn, DIM, layer.outProj, DIM, a, DIM);
       for (let i = 0; i < S * DIM; i++) h[i] = f(h[i] + f(layer.scale1[i % DIM] * a[i]));
