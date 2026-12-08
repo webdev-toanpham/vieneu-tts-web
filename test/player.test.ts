@@ -9,7 +9,9 @@ function fakeContext(clock: { t: number }) {
       return clock.t;
     },
     destination: {},
-    resume: async () => undefined,
+    state: 'running',
+    resume: async () => void (ctx.state = 'running'),
+    suspend: async () => void (ctx.state = 'suspended'),
     createBuffer: (_channels: number, length: number, rate: number) => ({ duration: length / rate, copyToChannel() {} }),
     createBufferSource() {
       const source = {
@@ -96,6 +98,83 @@ describe('StreamPlayer', () => {
     clock.t += 1;
     player.push(new Float32Array(Math.round(0.32 * 48000)));
     expect(starts).toHaveLength(0);
+  });
+
+  it('measures the device on the first pieces of a sentence generated in step with playback', () => {
+    const { clock, starts, player } = setup();
+    const estimate = { seconds: 10, maxSeconds: 24, lead: 2 };
+    player.start(estimate);
+    // 5× real time until 2 s ahead of the playback, then a piece as each one plays
+    clock.t = 1;
+    player.push(new Float32Array(Math.round(0.32 * 48000)));
+    for (let i = 1, received = 0.32; i < 13; i++, received += 0.8) {
+      clock.t += received - (clock.t - 1) > 2 ? 0.8 : 0.8 / 5;
+      player.push(new Float32Array(Math.round(0.8 * 48000)));
+    }
+    player.end();
+    expect(gaps(starts).every((g) => g === 0)).toBe(true);
+    // the next sentence starts on its first piece: the device is 5× faster than speech
+    starts.length = 0;
+    player.start(estimate);
+    clock.t += 30;
+    player.push(new Float32Array(Math.round(0.32 * 48000)));
+    expect(starts).toHaveLength(1);
+  });
+
+  it('lets the audio output rest once all has played, and wakes it for the next piece', () => {
+    vi.useFakeTimers();
+    try {
+      const clock = { t: 0 };
+      vi.spyOn(performance, 'now').mockImplementation(() => clock.t * 1000);
+      const { ctx, starts } = fakeContext(clock);
+      const player = new StreamPlayer({ context: ctx, suspendAfter: 2 });
+      const pass = (seconds: number) => {
+        clock.t += seconds;
+        vi.advanceTimersByTime(seconds * 1000);
+      };
+      // not in the middle of a sentence, however long its next piece takes
+      player.start({ seconds: 20, maxSeconds: 30 });
+      clock.t = 1;
+      player.push(new Float32Array(Math.round(0.32 * 48000)));
+      pass(30);
+      expect(ctx.state).toBe('running');
+      starts.length = 0;
+      player.start({ seconds: 2, maxSeconds: 3 });
+      play(player, clock, 5, 3, clock.t + 1); // 1.92 s of speech
+      const end = starts[2].at + starts[2].duration;
+      pass(end - clock.t + 1.9);
+      expect(ctx.state).toBe('running'); // 1.9 s after the last audio
+      pass(0.2);
+      expect(ctx.state).toBe('suspended');
+      // the next sentence wakes it
+      player.start({ seconds: 2, maxSeconds: 3 });
+      play(player, clock, 5, 3, clock.t + 5);
+      expect(ctx.state).toBe('running');
+      expect(starts).toHaveLength(6);
+      // stopped in the middle: it rests after the same silence
+      player.stop();
+      pass(2.1);
+      expect(ctx.state).toBe('suspended');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('leaves a context it was given running, unless asked', () => {
+    vi.useFakeTimers();
+    try {
+      const clock = { t: 0 };
+      vi.spyOn(performance, 'now').mockImplementation(() => clock.t * 1000);
+      const { ctx } = fakeContext(clock);
+      const player = new StreamPlayer({ context: ctx });
+      player.start({ seconds: 2, maxSeconds: 3 });
+      play(player, clock, 5, 3);
+      clock.t += 60;
+      vi.advanceTimersByTime(60_000);
+      expect(ctx.state).toBe('running');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('plays what it holds when the sentence ends, and nothing after stop()', () => {
