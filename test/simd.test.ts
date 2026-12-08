@@ -181,6 +181,20 @@ describe('SimdArena kernels of the codec’s layers', () => {
     expect(() => arena.rotary(qkv, cos, sin, keys, values, S, cap - S + 1, cap, s)).toThrow(/sizes/);
   });
 
+  it('reads a vector of the arena and writes results into one where they are (matvec)', () => {
+    const [H, rows] = [64, 37];
+    const arena = new SimdArena((rows * H + H + 2 * rows + 64) * 4 + 256, { h: H, maxRows: rows });
+    const table = arena.alloc(rows * H);
+    wild(table, 5);
+    const vec = arena.alloc(H + 16);
+    wild(vec, 6);
+    const copied = new Float32Array(rows);
+    arena.matvec(table, 0, rows, H, vec.slice(), 16, copied);
+    const out = arena.alloc(rows + 8).fill(3);
+    arena.matvec(table, 0, rows, H, vec, 16, out, H, 8);
+    expect(out.subarray(8)).toEqual(copied);
+    expect(Array.from(out.subarray(0, 8))).toEqual(new Array(8).fill(3));
+  });
 });
 
 describe('SimdArena qlinear and silu_mul', () => {

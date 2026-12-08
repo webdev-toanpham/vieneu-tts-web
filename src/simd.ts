@@ -1313,14 +1313,18 @@ export class SimdArena {
 
   /**
    * Same as model.ts matvec, with rows `stride` floats apart (default H, i.e. contiguous);
-   * `table` must be an array of this arena, H a multiple of 16.
+   * `table` must be an array of this arena, H a multiple of 16. The results go to `out` from
+   * `oo` on. A `vec` or an `out` of this arena is read or written where it is (not copied).
    */
-  matvec(table: Float32Array, base: number, rows: number, H: number, vec: Float32Array, vo: number, out: Float32Array, stride = H): void {
+  matvec(table: Float32Array, base: number, rows: number, H: number, vec: Float32Array, vo: number, out: Float32Array, stride = H, oo = 0): void {
     if (table.buffer !== this.memory.buffer) throw new Error('simd: table outside the arena');
-    if (H % 16 || H > this.vec.length || rows > this.out.length) throw new Error('simd: sizes');
-    this.vec.set(vec.subarray(vo, vo + H));
-    this.runMatvec(table.byteOffset + base * 4, rows, H, this.vec.byteOffset, this.out.byteOffset, stride * 4);
-    out.set(this.out.subarray(0, rows));
+    if (H % 16 || vo + H > vec.length || oo + rows > out.length) throw new Error('simd: sizes');
+    const inPlace = vec.buffer === this.memory.buffer;
+    const direct = out.buffer === this.memory.buffer;
+    if ((!inPlace && H > this.vec.length) || (!direct && rows > this.out.length)) throw new Error('simd: sizes');
+    if (!inPlace) this.vec.set(vec.subarray(vo, vo + H));
+    this.runMatvec(table.byteOffset + base * 4, rows, H, inPlace ? vec.byteOffset + vo * 4 : this.vec.byteOffset, direct ? out.byteOffset + oo * 4 : this.out.byteOffset, stride * 4);
+    if (!direct) out.set(this.out.subarray(0, rows), oo);
   }
 
   /**
