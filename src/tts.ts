@@ -2,6 +2,7 @@
 
 import { CACHE_NAME, type ModelFileName } from './files';
 import type { OrtWasmPaths, Request, Response, SpeechStats } from './protocol';
+import type { Int8Kernel } from './simd';
 import { DEFAULT_VOICE } from './voices';
 import { joinAudio } from './wav';
 
@@ -25,6 +26,12 @@ export interface VieneuOptions {
    * browsers without it (the same results for the int8 layers), to compare. Default: true.
    */
   relaxedSimd?: boolean;
+  /**
+   * The int8 kernel to run rather than the fastest of this browser and CPU (ignored if it
+   * cannot run here), to compare speeds: all give the same audio. 'dot16' or 'extmul' with
+   * plain SIMD, 'rdot7' or 'rdot8' with relaxed SIMD.
+   */
+  int8Kernel?: Int8Kernel;
   /** Other URLs for the model files (copies of the same files, e.g. on your own server). */
   files?: Partial<Record<ModelFileName, string>>;
   /** Cache API bucket the downloads are kept in; `null` downloads them every time. */
@@ -151,8 +158,8 @@ export class VieneuTTS {
       e.preventDefault();
       this.reset(new Error(e.message || 'VieNeu worker failed'));
     };
-    const { threads = defaultThreads(), prefillWorker, relaxedSimd, files, cacheName = CACHE_NAME } = this.options;
-    this.post(worker, { type: 'init', config: { threads, prefillWorker, relaxedSimd, files, cacheName } });
+    const { threads = defaultThreads(), prefillWorker, relaxedSimd, int8Kernel, files, cacheName = CACHE_NAME } = this.options;
+    this.post(worker, { type: 'init', config: { threads, prefillWorker, relaxedSimd, int8Kernel, files, cacheName } });
     this.worker = worker;
     return worker;
   }

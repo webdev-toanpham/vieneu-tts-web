@@ -8,6 +8,7 @@
 
 import type { BackboneDecoder, BackboneShape } from './backbone';
 import { Pool } from './pool';
+import type { Int8Kernel } from './simd';
 
 /**
  * Threads for the prefill's matrix products, `threads` in all (helpers made by `spawn`), if
@@ -16,7 +17,7 @@ import { Pool } from './pool';
 export async function prefillThreads(backbone: BackboneDecoder, threads: number, spawn: () => Worker): Promise<Pool | null> {
   if (threads < 2 || !(globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated || !(backbone.memory.buffer instanceof SharedArrayBuffer)) return null;
   try {
-    const pool = await Pool.create(threads, backbone.memory, backbone.relaxed, spawn);
+    const pool = await Pool.create(threads, backbone.memory, backbone.kernel, spawn);
     backbone.useThreads(pool);
     return pool;
   } catch (err) {
@@ -86,8 +87,8 @@ export interface PrefillInit {
   shape: BackboneShape;
   /** Threads for its matrix products (prefillThreads). */
   threads: number;
-  /** Relaxed SIMD where the browser has it (simd.ts useRelaxedSimd). */
-  relaxed: boolean;
+  /** The model worker's int8 kernel (simd.ts useInt8Kernel). */
+  kernel: Int8Kernel;
 }
 
 /** Model worker → prefill worker. */

@@ -12,13 +12,15 @@
 //   frame and RTF 0.27 rather than 0.29; on an iPhone 13 Pro Max, 29-70 ms a frame (slower
 //   than its CPU) and the page crashed after a few calls. It also needs ONNX Runtime's
 //   WebGPU build (29 MB more WebAssembly).
-// - int8 matrix products. With standard WebAssembly SIMD they are no faster than fp32 on
-//   ARM (i32x4.dot_i16x8_s is three instructions there: 30 GMAC/s on an M4 either way), and
-//   the audio changes (28-31 dB SNR with int8 weights). Relaxed SIMD would be faster, by
-//   fused multiply-add (x1.7) or its int8 dot product (x6.8, 7-bit inputs: ~22 dB), but
-//   Safari on iOS 26 does not have it.
+// - int8 matrix products: the audio changes (28-31 dB SNR with int8 weights; ~22 dB with
+//   7-bit inputs too). When this was tried they were no faster than fp32 either without
+//   relaxed SIMD (i32x4.dot_i16x8_s is three instructions on ARM: 30 GMAC/s on an M4 both
+//   ways); simd.ts's 'extmul' kernel has since doubled that, the audio would still change.
+//   With relaxed SIMD the fp32 products fuse their multiply-adds (x1.7), which Safari on
+//   iOS 26 does not have.
 
 import { MossDecoder } from './moss';
+import type { Int8Kernel } from './simd';
 
 /** The streaming decoder's state tensors (codec_browser_onnx_meta.json, streaming_decode). */
 export interface CodecSpec {
@@ -96,8 +98,8 @@ export type CodecRequest =
       spec: CodecSpec;
       /** Most frames a call decodes. */
       maxFrames: number;
-      /** Relaxed SIMD where the browser has it (simd.ts useRelaxedSimd); default true. */
-      relaxed?: boolean;
+      /** The model worker's int8 kernel (simd.ts useInt8Kernel): with a relaxed one, sgemm fuses its multiply-adds. */
+      kernel?: Int8Kernel;
     }
   | { type: 'decode'; id: number; stream: number; codes: Int32Array };
 

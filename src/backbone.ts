@@ -13,7 +13,7 @@
 
 import { f, floats, int8Linear, int8s, packLinear, rmsNorm, type Int8Weights, type Linear } from './layers';
 import { readNodes, readTensors, type OnnxTensor } from './onnx';
-import { SimdArena, type QgemmRunner } from './simd';
+import { SimdArena, int8KernelFor, type Int8Kernel, type QgemmRunner } from './simd';
 
 export interface BackboneShape {
   layers: number;
@@ -179,7 +179,7 @@ export class BackboneDecoder {
     const cacheFloats = 2 * L * kvHeads * maxPositions * headDim;
     const ff = weights[0].gate.n;
     const H = heads * headDim;
-    // scales, and the column sums (relaxed SIMD)
+    // scales, and the column sums (the byte kernels)
     const scaleFloats = 2 * weights.reduce((n, w) => n + Object.values(w).reduce((s, m) => s + m.n + 4, 0), 0);
     const scratchFloats = 4 * heads * headDim + (heads + 2 * kvHeads) * headDim + 3 * weights[0].gate.n + roundUp16(maxPositions) + 64;
     const qkvN = (heads + 2 * kvHeads) * headDim;
@@ -190,6 +190,7 @@ export class BackboneDecoder {
       maxK: Math.max(H, ff),
       maxN: Math.max(heads * headDim + 2 * kvHeads * headDim, 2 * ff),
       shared: shape.shared,
+      kernel: int8KernelFor(weights.flatMap((w) => Object.values(w).map((m) => m.w))),
     });
     const layers = weights.map((w, i): Layer => ({
       inNorm: floats(get(`c.layers.${i}.input_layernorm.weight`)),
@@ -209,9 +210,9 @@ export class BackboneDecoder {
     return new BackboneDecoder(arena, shape, layers, floats(get('c.norm.weight')), floats(inv[0]));
   }
 
-  /** Whether its int8 kernels use relaxed SIMD (a pool's helpers must too). */
-  get relaxed(): boolean {
-    return this.arena.relaxed;
+  /** Its int8 kernel (a pool's helpers must run the same). */
+  get kernel(): Int8Kernel {
+    return this.arena.kernel;
   }
 
   /** The memory of the weights and the cache (shared if loaded so: a pool's helpers work on it). */

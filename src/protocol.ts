@@ -1,6 +1,7 @@
 // Messages between VieneuTTS (the page) and the worker running the model.
 
 import type { ModelFileName } from './files';
+import type { Int8Kernel } from './simd';
 
 /** Formerly where ONNX Runtime found its WebAssembly files; ONNX Runtime is no longer used. */
 export type OrtWasmPaths = string | { mjs?: string; wasm?: string };
@@ -11,6 +12,8 @@ export interface WorkerConfig {
   prefillWorker?: boolean;
   /** false: the plain int8 kernels even where the browser has relaxed SIMD. */
   relaxedSimd?: boolean;
+  /** This int8 kernel rather than the fastest (if it runs here), to compare speeds. */
+  int8Kernel?: Int8Kernel;
   files?: Partial<Record<ModelFileName, string>>;
   /** null: no caching. */
   cacheName: string | null;
