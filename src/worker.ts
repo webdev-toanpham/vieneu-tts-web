@@ -175,10 +175,10 @@ let model: Promise<Model> | null = null;
  */
 function loadHeads(npz: ArrayBuffer): { heads: Heads; arena: SimdArena } {
   const arrays = readNpz(npz);
-  // + 16 bytes each: arrays start on 16 bytes
-  const bytes = [...arrays].reduce((n, [name, a]) => n + (name === 'audio_emb' ? a.data.length + (a.data.length / config.hidden_size) * 4 + 32 : a.data.length * 4 + 16), 0);
+  // + 16 bytes each: arrays start on 16 bytes; the audio table's rows have a scale and a sum each
+  const bytes = [...arrays].reduce((n, [name, a]) => n + (name === 'audio_emb' ? a.data.length + (a.data.length / config.hidden_size) * 8 + 48 : a.data.length * 4 + 16), 0);
   const arena = new SimdArena(bytes, { h: config.hidden_size, maxRows: Math.max(config.audio_vocab_size, config.text_vocab_size) });
-  return { heads: headsFromNpz(arrays, (n) => arena.alloc(n), (n) => arena.allocInt8(n)), arena };
+  return { heads: headsFromNpz(arrays, (n) => arena.alloc(n), (n) => arena.allocInt8(n), (n) => arena.allocInt32(n)), arena };
 }
 
 function loadModel(): Promise<Model> {

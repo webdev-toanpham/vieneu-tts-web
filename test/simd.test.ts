@@ -396,6 +396,26 @@ describe('SimdArena matvec8 (logits against an int8 table)', () => {
     got.forEach((x, r) => expect(Math.abs(x - want[r])).toBeLessThan(scale * 1e-3));
   });
 
+  it.skipIf(!RELAXED_SIMD)('scores the same by the relaxed dot product, bit for bit (matvec8r)', async () => {
+    const { EmbeddingRows } = await import('../src/model');
+    const [H, rows] = [768, 300];
+    // rows with every int8 value, the ends included
+    const data = Float32Array.from({ length: rows * H }, (_, i) => (((i * 2654435761) >>> 24) - 128 + (i % H === 0 ? 0.4 : 0)) * 0.01 * (1 + (Math.floor(i / H) % 5)));
+    const vectors = [0, 1, 2].map((seed) => Float32Array.from({ length: H + 5 }, (_, i) => (seed === 2 ? (i % 2 ? -1 : 1) : Math.cos(i * 0.11 + seed) * (i % 9 === 0 ? 2 : 0.3))));
+    const scored = (['dot16', 'rdot7'] as const).map((kernel) => {
+      const arena = new SimdArena(rows * H * 2 + rows * 16 + 1024, { h: H, maxRows: 1024, kernel });
+      const table = EmbeddingRows.int8(data, H, (n) => arena.allocInt8(n), (n) => arena.alloc(n), kernel === 'dot16' ? undefined : (n) => arena.allocInt32(n));
+      expect(table.sums === null).toBe(kernel === 'dot16');
+      return vectors.map((vec) => {
+        const got = new Float32Array(rows - 7);
+        arena.matvec8(table, 7, rows - 7, H, vec, 5, got);
+        return got;
+      });
+    });
+    expect(scored[1]).toEqual(scored[0]);
+    expect(scored[0][0].some((x) => x !== 0)).toBe(true);
+  });
+
   it('keeps each value within half a step of its row’s scale', async () => {
     const { EmbeddingRows } = await import('../src/model');
     const H = 32;

@@ -108,25 +108,39 @@ export class EmbeddingRows {
     readonly floats: Float32Array | null,
     readonly int8: Int8Array | null,
     readonly scales: Float32Array | null,
+    /** Each int8 row's sum of values, if asked for (simd.ts matvec8 with relaxed SIMD). */
+    readonly sums: Int32Array | null = null,
   ) {}
 
   static float(data: Float32Array, H: number): EmbeddingRows {
     return new EmbeddingRows(H, data, null, null);
   }
 
-  /** `data` (rows of H floats) as int8, each row by its largest magnitude / 127. */
-  static int8(data: Float32Array, H: number, alloc8: (n: number) => Int8Array = (n) => new Int8Array(n), alloc: (n: number) => Float32Array = (n) => new Float32Array(n)): EmbeddingRows {
+  /**
+   * `data` (rows of H floats) as int8, each row by its largest magnitude / 127. With
+   * `alloc32`, each row's sum of int8 values too (into an array from it).
+   */
+  static int8(
+    data: Float32Array,
+    H: number,
+    alloc8: (n: number) => Int8Array = (n) => new Int8Array(n),
+    alloc: (n: number) => Float32Array = (n) => new Float32Array(n),
+    alloc32?: (n: number) => Int32Array,
+  ): EmbeddingRows {
     const rows = data.length / H;
     const q = alloc8(data.length);
     const scales = alloc(rows);
+    const sums = alloc32?.(rows) ?? null;
     for (let r = 0; r < rows; r++) {
       let max = 0;
       for (let i = r * H; i < (r + 1) * H; i++) max = Math.max(max, Math.abs(data[i]));
       const scale = Math.fround(max / 127) || 1;
       scales[r] = scale;
-      for (let i = r * H; i < (r + 1) * H; i++) q[i] = Math.round(data[i] / scale);
+      let sum = 0;
+      for (let i = r * H; i < (r + 1) * H; i++) sum += q[i] = Math.round(data[i] / scale);
+      if (sums) sums[r] = sum;
     }
-    return new EmbeddingRows(H, null, q, scales);
+    return new EmbeddingRows(H, null, q, scales, sums);
   }
 
   /** out[off…] += row r */
@@ -165,7 +179,12 @@ export interface Heads {
  * The heads, each array copied into one from `alloc` (e.g. a SimdArena's), so the npz
  * buffer can be let go; the audio table as int8 if `alloc8` is given (into arrays from it).
  */
-export function headsFromNpz(arrays: Map<string, NpyArray>, alloc: (length: number) => Float32Array = (n) => new Float32Array(n), alloc8?: (length: number) => Int8Array): Heads {
+export function headsFromNpz(
+  arrays: Map<string, NpyArray>,
+  alloc: (length: number) => Float32Array = (n) => new Float32Array(n),
+  alloc8?: (length: number) => Int8Array,
+  alloc32?: (length: number) => Int32Array,
+): Heads {
   const get = (name: string) => {
     const a = arrays.get(name);
     if (!a) throw new Error(`heads: ${name} missing`);
@@ -178,7 +197,7 @@ export function headsFromNpz(arrays: Map<string, NpyArray>, alloc: (length: numb
   const H = audio.shape[audio.shape.length - 1];
   return {
     textEmb: get('text_emb'),
-    audioEmb: alloc8 ? EmbeddingRows.int8(audio.data, H, alloc8, alloc) : EmbeddingRows.float(get('audio_emb'), H),
+    audioEmb: alloc8 ? EmbeddingRows.int8(audio.data, H, alloc8, alloc, alloc32) : EmbeddingRows.float(get('audio_emb'), H),
     xvecW: get('xvec_w'),
     xvecB: get('xvec_b'),
     lnW: get('xvec_ln_w'),
