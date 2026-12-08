@@ -110,8 +110,8 @@ export class MossDecoder {
     this.attn = arena.alloc(maxS * DIM);
     this.ff = arena.alloc(maxS * FF);
     this.out = arena.alloc(Math.max(maxS * maxOut, roundUp(maxFrames, 4) * 768));
-    this.cos = new Float32Array(maxS * (HEAD / 2));
-    this.sin = new Float32Array(maxS * (HEAD / 2));
+    this.cos = arena.alloc(maxS * (HEAD / 2));
+    this.sin = arena.alloc(maxS * (HEAD / 2));
   }
 
   /**
@@ -164,11 +164,11 @@ export class MossDecoder {
       if (ctx.some((c) => c !== ctx[0])) throw new Error('codec: windows differ within a transformer');
       return { d, layers: ctx.length, context: ctx[0], rate, cap: roundUp(ctx[0] + rate * maxFrames, 16) };
     });
-    const weightFloats = matmuls.reduce((s, m) => s + m.data.length + 4, 0) + 512 * 768 + 4;
+    const weightFloats = matmuls.reduce((s, m) => s + m.data.length + 4, 0) + 512 * 768 + 4 + plan.reduce((s, p) => s + p.layers * 2 * (DIM + 4), 0);
     const cacheFloats = plan.reduce((s, p) => s + p.layers * 2 * (HEADS * HEAD * p.cap + 4), 0);
     const maxS = plan[plan.length - 1].rate * maxFrames;
     const maxCap = Math.max(...plan.map((p) => p.cap));
-    const scratchFloats = roundUp(maxFrames, 4) * 512 + maxS * (384 + DIM * 2 + 3 * DIM + DIM + FF + 768) + ATTENTION_ROWS * maxCap + roundUp(maxFrames, 4) * 768 + 16 * 10;
+    const scratchFloats = roundUp(maxFrames, 4) * 512 + maxS * (384 + DIM * 2 + 3 * DIM + DIM + FF + 768 + HEAD) + ATTENTION_ROWS * maxCap + roundUp(maxFrames, 4) * 768 + 16 * 12;
     const arena = new SimdArena((weightFloats + cacheFloats + scratchFloats) * 4 + 64);
     const inArena = (src: Float32Array) => {
       const dst = arena.alloc(src.length);
@@ -190,8 +190,8 @@ export class MossDecoder {
         return {
           ln1: [get(`${pre}.${l}.norm1.weight`).data, get(`${pre}.${l}.norm1.bias`).data],
           ln2: [get(`${pre}.${l}.norm2.weight`).data, get(`${pre}.${l}.norm2.bias`).data],
-          scale1: get(`${pre}.${l}.layer_scale_1.scale`).data,
-          scale2: get(`${pre}.${l}.layer_scale_2.scale`).data,
+          scale1: inArena(get(`${pre}.${l}.layer_scale_1.scale`).data),
+          scale2: inArena(get(`${pre}.${l}.layer_scale_2.scale`).data),
           inProj: inArena(inProj.data),
           outProj: inArena(outProjL.data),
           ffn0: inArena(ffn0.data),
@@ -291,27 +291,9 @@ export class MossDecoder {
     for (const layer of stage.layers) {
       layerNorm(h, S, layer.ln1, a);
       arena.sgemm(S, DIM, 3 * DIM, a, DIM, layer.inProj, 3 * DIM, qkv, 3 * DIM);
-      for (let i = 0; i < S; i++) {
-        const row = i * 3 * DIM;
-        for (let hd = 0; hd < HEADS; hd++) {
-          const q = row + hd * HEAD;
-          const k = row + DIM + hd * HEAD;
-          const v = row + 2 * DIM + hd * HEAD;
-          for (let p = 0; p < half; p++) {
-            const c = cos[i * half + p];
-            const sn = sin[i * half + p];
-            const q0 = qkv[q + 2 * p];
-            const q1 = qkv[q + 2 * p + 1];
-            const k0 = qkv[k + 2 * p];
-            const k1 = qkv[k + 2 * p + 1];
-            qkv[q + 2 * p] = f(f(f(q0 * c) - f(q1 * sn)) * s);
-            qkv[q + 2 * p + 1] = f(f(f(q0 * sn) + f(q1 * c)) * s);
-            layer.keys[(hd * HEAD + 2 * p) * cap + used + i] = f(f(f(k0 * c) - f(k1 * sn)) * s);
-            layer.keys[(hd * HEAD + 2 * p + 1) * cap + used + i] = f(f(f(k0 * sn) + f(k1 * c)) * s);
-          }
-          layer.values.set(qkv.subarray(v, v + HEAD), (hd * cap + used + i) * HEAD);
-        }
-      }
+      // q and k: each pair (x0, x1) rotated by its position's angle and scaled, (x0·cos − x1·sin)·s
+      // and (x0·sin + x1·cos)·s; k and v into the caches at the new positions.
+      arena.rotary(qkv, cos, sin, layer.keys, layer.values, S, used, cap, s);
       for (let hd = 0; hd < HEADS; hd++) {
         const keys = layer.keys.subarray(hd * HEAD * cap);
         const values = layer.values.subarray(hd * cap * HEAD);
@@ -335,12 +317,12 @@ export class MossDecoder {
         }
       }
       arena.sgemm(S, DIM, DIM, attn, DIM, layer.outProj, DIM, a, DIM);
-      for (let i = 0; i < S * DIM; i++) h[i] = f(h[i] + f(layer.scale1[i % DIM] * a[i]));
+      arena.scaleAdd(h, a, layer.scale1, S, DIM);
       layerNorm(h, S, layer.ln2, a);
       arena.sgemm(S, DIM, FF, a, DIM, layer.ffn0, FF, ff, FF);
       arena.gelu(ff, S * FF);
       arena.sgemm(S, FF, DIM, ff, FF, layer.ffn2, DIM, a, DIM);
-      for (let i = 0; i < S * DIM; i++) h[i] = f(h[i] + f(layer.scale2[i % DIM] * a[i]));
+      arena.scaleAdd(h, a, layer.scale2, S, DIM);
     }
     arena.sgemm(S, DIM, stage.outDim, h, DIM, stage.outputProj, stage.outDim, out, stage.outDim);
 

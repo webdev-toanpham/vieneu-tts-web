@@ -124,6 +124,65 @@ describe('SimdArena fp32 kernels', () => {
   });
 });
 
+describe('SimdArena kernels of the codec’s layers', () => {
+  const f = Math.fround;
+  /** Floats of many sizes, either sign: sums and products that round. */
+  const wild = (a: Float32Array, seed: number) => a.forEach((_, i) => (a[i] = Math.sin(i * 0.731 + seed) * 10 ** ((i % 7) - 3)));
+
+  it('adds a layer’s scaled output to the residual as the JavaScript loop did, bit for bit (scale_add)', () => {
+    const [rows, n] = [7, 256];
+    const arena = new SimdArena((2 * rows * n + n) * 4 + 256);
+    const [h, a, scale] = [arena.alloc(rows * n), arena.alloc(rows * n), arena.alloc(n)];
+    wild(h, 1);
+    wild(a, 2);
+    wild(scale, 3);
+    const want = Float32Array.from(h, (x, i) => f(x + f(scale[i % n] * a[i])));
+    arena.scaleAdd(h, a, scale, rows, n);
+    expect(h).toEqual(want);
+    // with ones: a plain sum (the backbone's residual)
+    scale.fill(1);
+    const sum = Float32Array.from(h, (x, i) => f(x + a[i]));
+    arena.scaleAdd(h, a, scale, rows, n);
+    expect(h).toEqual(sum);
+  });
+
+  it('rotates q and k and fills the caches as the JavaScript loop did, bit for bit (rotary)', () => {
+    const [HEADS, HEAD, DIM, half] = [4, 64, 256, 32];
+    const [S, used, cap] = [6, 5, 32];
+    const arena = new SimdArena((S * 3 * DIM + 2 * S * half + 2 * HEADS * HEAD * cap) * 4 + 256);
+    const [qkv, cos, sin] = [arena.alloc(S * 3 * DIM), arena.alloc(S * half), arena.alloc(S * half)];
+    const [keys, values] = [arena.alloc(HEADS * HEAD * cap), arena.alloc(HEADS * cap * HEAD)];
+    wild(qkv, 4);
+    cos.forEach((_, i) => (cos[i] = f(Math.cos(i * 0.37))));
+    sin.forEach((_, i) => (sin[i] = f(Math.sin(i * 0.37))));
+    keys.fill(7); // what is there already stays
+    values.fill(-7);
+    const s = f(Math.sqrt(f(1 / f(Math.sqrt(HEAD)))));
+    const want = { qkv: qkv.slice(), keys: keys.slice(), values: values.slice() };
+    for (let i = 0; i < S; i++) {
+      const row = i * 3 * DIM;
+      for (let hd = 0; hd < HEADS; hd++) {
+        const [q, k, v] = [row + hd * HEAD, row + DIM + hd * HEAD, row + 2 * DIM + hd * HEAD];
+        for (let p = 0; p < half; p++) {
+          const [c, sn] = [cos[i * half + p], sin[i * half + p]];
+          const [q0, q1, k0, k1] = [qkv[q + 2 * p], qkv[q + 2 * p + 1], qkv[k + 2 * p], qkv[k + 2 * p + 1]];
+          want.qkv[q + 2 * p] = f(f(f(q0 * c) - f(q1 * sn)) * s);
+          want.qkv[q + 2 * p + 1] = f(f(f(q0 * sn) + f(q1 * c)) * s);
+          want.keys[(hd * HEAD + 2 * p) * cap + used + i] = f(f(f(k0 * c) - f(k1 * sn)) * s);
+          want.keys[(hd * HEAD + 2 * p + 1) * cap + used + i] = f(f(f(k0 * sn) + f(k1 * c)) * s);
+        }
+        want.values.set(qkv.subarray(v, v + HEAD), (hd * cap + used + i) * HEAD);
+      }
+    }
+    arena.rotary(qkv, cos, sin, keys, values, S, used, cap, s);
+    expect(qkv).toEqual(want.qkv);
+    expect(keys).toEqual(want.keys);
+    expect(values).toEqual(want.values);
+    expect(() => arena.rotary(qkv, cos, sin, keys, values, S, cap - S + 1, cap, s)).toThrow(/sizes/);
+  });
+
+});
+
 describe('SimdArena qlinear and silu_mul', () => {
   it('quantizes, multiplies and scales as int8LinearJs does, bit for bit', async () => {
     const { packLinear, int8LinearJs } = await import('../src/layers');

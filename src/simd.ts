@@ -931,21 +931,125 @@ const qlinear8Body = (kernel: Int8Kernel) => {
   ];
 };
 
+// ── Two more for the codec's layers (moss.ts), each float computed as its JavaScript was ──
+
+/** i8x16.shuffle picking four float lanes of two vectors: 0…3 of the first, 4…7 of the second. */
+const shuffle32 = (...picked: number[]) => simd(0x0d, ...picked.flatMap((l) => [0, 1, 2, 3].map((b) => l * 4 + b)));
+
+// scale_add(h, a, scale, rows, n): h[r][j] += scale[j] · a[r][j] for rows × n floats (n % 4 ==
+// 0): a multiply then an add, each rounded (never fused): a layer's output, scaled, into the
+// residual stream.
+const scaleAddBody = (() => {
+  const { at: v, decl } = frame(5, ['p', 'q', 's', 'rowEnd', 'end'], [], []);
+  const [HP, AP, SCALE, ROWS, N] = [0, 1, 2, 3, 4];
+  return [
+    ...decl,
+    ...get(HP), ...set(v.p), ...get(AP), ...set(v.q),
+    ...get(HP), ...get(ROWS), ...get(N), ...MUL, ...i32(2), ...SHL, ...ADD, ...set(v.end),
+    ...BLOCK, ...LOOP,
+    ...get(v.p), ...get(v.end), ...GE_U, ...brIf(1),
+    ...get(SCALE), ...set(v.s),
+    ...get(v.p), ...get(N), ...i32(2), ...SHL, ...ADD, ...set(v.rowEnd),
+    ...LOOP,
+    ...get(v.p),
+    ...get(v.p), ...v128Load(0), ...get(v.s), ...v128Load(0), ...get(v.q), ...v128Load(0), ...F32X4_MUL, ...F32X4_ADD,
+    ...v128Store(0),
+    ...get(v.p), ...i32(16), ...ADD, ...set(v.p),
+    ...get(v.q), ...i32(16), ...ADD, ...set(v.q),
+    ...get(v.s), ...i32(16), ...ADD, ...set(v.s),
+    ...get(v.p), ...get(v.rowEnd), ...LT_U, ...brIf(0),
+    ...END,
+    ...br(0), ...END, ...END,
+    ...END,
+  ];
+})();
+
+// rotary(qkv, cos, sin, keys, values, rows, used, cap, s): the codec's attention inputs for
+// `rows` new positions, 4 heads of 64. qkv: rows of q | k | v (768 floats). cos, sin: 32 per
+// row (its position's angles). For each pair (x0, x1) of q and of k: (x0·cos − x1·sin)·s and
+// (x0·sin + x1·cos)·s, each product and sum rounded. q in place; k into the cache of keys,
+// [head][dimension][cap positions], at position used + row; v into the cache of values,
+// [head][cap positions][64].
+const rotaryBody = (() => {
+  const { at: v, decl } = frame(
+    9,
+    ['i', 'hd', 'c', 'row', 'qp', 'cp', 'sp', 'kp', 'vp', 'capB', 'pos4'],
+    [],
+    ['a', 'b', 'even', 'odd', 'cv', 'sv', 'r0', 'r1', 'sc'],
+  );
+  const [QKV, COS, SIN, KEYS, VALUES, ROWS, USED, CAP, S] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+  /** The pairs at qp + offset (8 floats) rotated and scaled: the first of each pair in r0, the second in r1. */
+  const rotate = (offset: number) => [
+    ...get(v.qp), ...v128Load(offset), ...set(v.a),
+    ...get(v.qp), ...v128Load(offset + 16), ...set(v.b),
+    ...get(v.a), ...get(v.b), ...shuffle32(0, 2, 4, 6), ...set(v.even),
+    ...get(v.a), ...get(v.b), ...shuffle32(1, 3, 5, 7), ...set(v.odd),
+    ...get(v.even), ...get(v.cv), ...F32X4_MUL, ...get(v.odd), ...get(v.sv), ...F32X4_MUL, ...F32X4_SUB, ...get(v.sc), ...F32X4_MUL, ...set(v.r0),
+    ...get(v.even), ...get(v.sv), ...F32X4_MUL, ...get(v.odd), ...get(v.cv), ...F32X4_MUL, ...F32X4_ADD, ...get(v.sc), ...F32X4_MUL, ...set(v.r1),
+  ];
+  return [
+    ...decl,
+    ...get(CAP), ...i32(2), ...SHL, ...set(v.capB),
+    ...get(S), ...F32X4_SPLAT, ...set(v.sc),
+    ...i32(0), ...set(v.i),
+    ...get(QKV), ...set(v.row),
+    ...BLOCK, ...LOOP, // rows
+    ...get(v.i), ...get(ROWS), ...GE_U, ...brIf(1),
+    ...get(USED), ...get(v.i), ...ADD, ...i32(2), ...SHL, ...set(v.pos4),
+    ...i32(0), ...set(v.hd),
+    ...LOOP, // heads
+    ...get(v.row), ...get(v.hd), ...i32(8), ...SHL, ...ADD, ...set(v.qp),
+    ...get(COS), ...get(v.i), ...i32(7), ...SHL, ...ADD, ...set(v.cp),
+    ...get(SIN), ...get(v.i), ...i32(7), ...SHL, ...ADD, ...set(v.sp),
+    ...get(KEYS), ...get(v.hd), ...i32(6), ...SHL, ...get(v.capB), ...MUL, ...ADD, ...get(v.pos4), ...ADD, ...set(v.kp),
+    ...i32(0), ...set(v.c),
+    ...LOOP, // 4 pairs at a time
+    ...get(v.cp), ...v128Load(0), ...set(v.cv),
+    ...get(v.sp), ...v128Load(0), ...set(v.sv),
+    ...rotate(0), // q, back where it was
+    ...get(v.qp), ...get(v.r0), ...get(v.r1), ...shuffle32(0, 4, 1, 5), ...v128Store(0),
+    ...get(v.qp), ...get(v.r0), ...get(v.r1), ...shuffle32(2, 6, 3, 7), ...v128Store(16),
+    ...rotate(1024), // k, a dimension of the cache each
+    ...[0, 1, 2, 3].flatMap((l) =>
+      [v.r0, v.r1].flatMap((r) => [...get(v.kp), ...get(r), ...lane(l), ...F32_STORE, ...get(v.kp), ...get(v.capB), ...ADD, ...set(v.kp)]),
+    ),
+    ...get(v.qp), ...i32(32), ...ADD, ...set(v.qp),
+    ...get(v.cp), ...i32(16), ...ADD, ...set(v.cp),
+    ...get(v.sp), ...i32(16), ...ADD, ...set(v.sp),
+    ...get(v.c), ...i32(1), ...ADD, ...set(v.c),
+    ...get(v.c), ...i32(8), ...LT_U, ...brIf(0),
+    ...END,
+    // v: the head's 64 floats, as they are
+    ...get(VALUES), ...get(v.hd), ...get(CAP), ...MUL, ...get(USED), ...ADD, ...get(v.i), ...ADD, ...i32(8), ...SHL, ...ADD, ...set(v.vp),
+    ...get(v.row), ...get(v.hd), ...i32(8), ...SHL, ...ADD, ...set(v.qp),
+    ...Array.from({ length: 16 }, (_, j) => [...get(v.vp), ...get(v.qp), ...v128Load(2048 + 16 * j), ...v128Store(16 * j)]).flat(),
+    ...get(v.hd), ...i32(1), ...ADD, ...set(v.hd),
+    ...get(v.hd), ...i32(4), ...LT_U, ...brIf(0),
+    ...END,
+    ...get(v.row), ...i32(3072), ...ADD, ...set(v.row),
+    ...get(v.i), ...i32(1), ...ADD, ...set(v.i),
+    ...br(0), ...END, ...END,
+    ...END,
+  ];
+})();
+
 const fnType = (params: number) => [0x60, ...vec(new Array(params).fill([I32])), ...vec([])];
 const sig = (params: number[], results: number[]) => [0x60, ...vec(params.map((t) => [t])), ...vec(results.map((t) => [t]))];
 
 /**
  * The module: imports its memory (env.memory; shared, for threads: pool.ts), exports matvec,
- * qgemv, sgemm, softmax, gelu, qlinear, silu_mul, qgemm, quant16, matvec8, and for the byte
- * kernels quant8, qgemm8, qlinear8. With relaxed SIMD ('rdot7', 'rdot8'), sgemm multiplies
- * and adds in one instruction.
+ * qgemv, sgemm, softmax, gelu, qlinear, silu_mul, qgemm, quant16, matvec8, for the byte
+ * kernels quant8, qgemm8, qlinear8, and for the codec scale_add and rotary. With relaxed SIMD
+ * ('rdot7', 'rdot8'), sgemm multiplies and adds in one instruction.
  */
 const moduleBytes = (shared: boolean, kernel: Int8Kernel) => {
   const bytes = kernel !== 'dot16';
-  const names = ['matvec', 'qgemv', 'sgemm', 'softmax', 'gelu', 'qlinear', 'silu_mul', 'qgemm', 'quant16', 'matvec8', ...(bytes ? ['quant8', 'qgemm8', 'qlinear8'] : [])];
+  const relaxed = kernel.startsWith('rdot');
+  const names = ['matvec', 'qgemv', 'sgemm', 'softmax', 'gelu', 'qlinear', 'silu_mul', 'qgemm', 'quant16', 'matvec8', ...(bytes ? ['quant8', 'qgemm8', 'qlinear8'] : []), 'scale_add', 'rotary'];
   const bodies = [
-    matvecBody, qgemvBody, sgemmBodyOf(kernel.startsWith('rdot')), softmaxBody, geluBody, qlinearBody, siluBody, qgemmBody, quant16Body, matvec8Body,
+    matvecBody, qgemvBody, sgemmBodyOf(relaxed), softmaxBody, geluBody, qlinearBody, siluBody, qgemmBody, quant16Body, matvec8Body,
     ...(bytes ? [quant8Body(biased(kernel)), qgemm8Body(kernel), qlinear8Body(kernel)] : []),
+    scaleAddBody, rotaryBody,
   ];
   return Uint8Array.from([
     ...[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
@@ -959,11 +1063,12 @@ const moduleBytes = (shared: boolean, kernel: Int8Kernel) => {
         sig([I32, I32, I32, I32, I32, F32, I32, I32, I32, I32, I32], []), // 9 qgemm8
         fnType(10), // 10 qlinear8
         sig([I32, I32, I32, I32, I32, F32, I32], []), // 11 matvec8
+        sig([I32, I32, I32, I32, I32, I32, I32, I32, F32], []), // 12 rotary
       ]),
     ),
     // import memory: min 1 page; shared, up to 4 GB (any shared memory of that size or less)
     ...section(2, vec([[...str('env'), ...str('memory'), 0x02, ...(shared ? [0x03, 1, ...uleb(65536)] : [0x00, 1])]])),
-    ...section(3, vec([[1], [0], [2], [3], [4], [2], [5], [6], [7], [11], ...(bytes ? [[8], [9], [10]] : [])])),
+    ...section(3, vec([[1], [0], [2], [3], [4], [2], [5], [6], [7], [11], ...(bytes ? [[8], [9], [10]] : []), [0], [12]])),
     ...section(7, vec(names.map((name, i) => [...str(name), 0x00, i]))),
     ...section(10, vec(bodies.map((b) => [...uleb(b.length), ...b]))),
   ]);
@@ -1138,6 +1243,8 @@ export class SimdArena {
   private readonly runQgemm: (x: number, rows: number, k: number, w: number, n: number, xs: number, ws: number, out: number, ldo: number) => void;
   private readonly runQuant16: (x: number, count: number, q: number) => number;
   private readonly runMatvec8: (table: number, scales: number, rows: number, h: number, x: number, xs: number, out: number) => void;
+  private readonly runScaleAdd: (h: number, a: number, scale: number, rows: number, n: number) => void;
+  private readonly runRotary: (qkv: number, cos: number, sin: number, keys: number, values: number, rows: number, used: number, cap: number, s: number) => void;
   private readonly x16: Int16Array;
   private readonly runQuant8: ((x: number, count: number, q: number, zp: number) => number) | null;
   private readonly runQgemm8: ((...args: number[]) => void) | null;
@@ -1169,6 +1276,8 @@ export class SimdArena {
     this.runQgemm = instance.exports.qgemm as SimdArena['runQgemm'];
     this.runQuant16 = instance.exports.quant16 as SimdArena['runQuant16'];
     this.runMatvec8 = instance.exports.matvec8 as SimdArena['runMatvec8'];
+    this.runScaleAdd = instance.exports.scale_add as SimdArena['runScaleAdd'];
+    this.runRotary = instance.exports.rotary as SimdArena['runRotary'];
     this.runQuant8 = bytesKernel ? (instance.exports.quant8 as NonNullable<SimdArena['runQuant8']>) : null;
     this.runQgemm8 = bytesKernel ? (instance.exports.qgemm8 as NonNullable<SimdArena['runQgemm8']>) : null;
     this.runQlinear8 = bytesKernel ? (instance.exports.qlinear8 as NonNullable<SimdArena['runQlinear8']>) : null;
@@ -1391,6 +1500,25 @@ export class SimdArena {
     this.own(src, dst);
     if (n % 4) throw new Error('simd: silu_mul needs n % 4 == 0');
     this.runSilu(src.byteOffset, n, dst.byteOffset);
+  }
+
+  /** h (rows × n) += scale (n floats) · a (rows × n): a multiply then an add for each float, each rounded (n % 4 == 0). */
+  scaleAdd(h: Float32Array, a: Float32Array, scale: Float32Array, rows: number, n: number): void {
+    this.own(h, a, scale);
+    if (n % 4 || scale.length < n || h.length < rows * n || a.length < rows * n) throw new Error('simd: scaleAdd sizes');
+    this.runScaleAdd(h.byteOffset, a.byteOffset, scale.byteOffset, rows, n);
+  }
+
+  /**
+   * The codec's attention inputs for `rows` new positions (4 heads of 64; moss.ts): `qkv`
+   * rows of q | k | v; `cos`, `sin` 32 a row. q's pairs rotated and scaled by `s` in place;
+   * k's into `keys` ([head][dimension][cap]) at position used + row; v into `values`
+   * ([head][cap][64]). Float for float what the JavaScript loop computed.
+   */
+  rotary(qkv: Float32Array, cos: Float32Array, sin: Float32Array, keys: Float32Array, values: Float32Array, rows: number, used: number, cap: number, s: number): void {
+    this.own(qkv, cos, sin, keys, values);
+    if (qkv.length < rows * 768 || cos.length < rows * 32 || sin.length < rows * 32 || used + rows > cap || keys.length < 256 * cap || values.length < 256 * cap) throw new Error('simd: rotary sizes');
+    this.runRotary(qkv.byteOffset, cos.byteOffset, sin.byteOffset, keys.byteOffset, values.byteOffset, rows, used, cap, s);
   }
 
   /** x · (1 + erf(x / √2)) / 2 for n floats (n % 4 == 0), in place. */
