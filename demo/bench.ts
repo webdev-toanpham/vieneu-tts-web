@@ -17,6 +17,10 @@
 //   ?report=URL  each result is also POSTed there (a collector on the computer, for a phone's)
 import { MODEL_FILES, VieneuTTS, supportIssue, type ModelFileName, type SpeechStats } from '../src/index';
 import { RELAXED_SIMD, bestInt8Kernel, type Int8Kernel } from '../src/simd';
+import { isolate } from './isolate';
+
+// Before anything else: on the first visit to a host without the isolation headers, the page loads again.
+await isolate();
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const out = $<HTMLPreElement>('out');

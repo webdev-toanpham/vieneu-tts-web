@@ -43,6 +43,7 @@
     "test-data": "node scripts/fetch-test-data.mjs",
     "typecheck": "tsc --noEmit",
     "demo": "vite --config demo/vite.config.js",
+    "demo:build": "vite build --config demo/vite.config.js",
     "prepare": "npm run build"
   },
   "devDependencies": {

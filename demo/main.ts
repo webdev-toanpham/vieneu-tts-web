@@ -1,4 +1,7 @@
 import { DEFAULT_VOICE, StreamPlayer, VieneuTTS, listVoices, supportIssue, toWav } from '../src/index';
+import { isolate } from './isolate';
+
+await isolate();
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const text = $<HTMLTextAreaElement>('text');
