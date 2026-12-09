@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>vieneu-tts-web benchmark</title>
+    <style>body{color:#1d2433;max-width:720px;margin:24px auto;padding:0 16px;font:16px/1.5 system-ui,sans-serif}.row{flex-wrap:wrap;align-items:center;gap:8px;margin:12px 0;display:flex}select,button{font:inherit;min-height:44px;padding:6px 10px}table{border-collapse:collapse;width:100%;font-size:14px}th,td{text-align:left;border-bottom:1px solid #dde;padding:6px 4px}pre{white-space:pre-wrap;word-break:break-word;color:#556;font-size:12px}</style>
+    <script type="module" crossorigin src="./assets/bench-CPlKCW_i.js"></script>
+    <link rel="modulepreload" crossorigin href="./assets/isolate-DwXkViuS.js">
+  </head>
+  <body>
+    <h1>Benchmark</h1>
+    <p><a href="./">← Trang demo</a></p>
+    <p>Đo tốc độ tạo giọng trên máy này. RTF dưới 1 là nhanh hơn thời gian nói. Thử vài số thread: trên điện thoại, ít thread đôi khi nhanh hơn. Mỗi lần chạy, trang tải lại để bắt đầu với bộ nhớ trống; kết quả được giữ lại.</p>
+    <p>Đo pin: chọn số phút ở ô “Đo pin”, ghi lại % pin trước và sau (rút sạc, giữ nguyên độ sáng màn hình), rồi so hai lần chạy có và không có “Theo nhịp phát”. Cột “CPU” là số giây xử lý cho mỗi giây giọng nói: càng nhỏ càng ít tốn pin.</p>
+    <div class="row">
+      <label>Thread
+        <select id="threads">
+          <option>auto</option><option>1</option><option>2</option><option>3</option><option>4</option><option>6</option>
+        </select>
+      </label>
+      <label>Văn bản
+        <select id="length">
+          <option value="short">ngắn</option><option value="medium" selected>vừa</option><option value="long">dài</option>
+        </select>
+      </label>
+      <label>Đo pin
+        <select id="minutes">
+          <option value="0">không</option><option value="2">2 phút</option><option value="5">5 phút</option><option value="10">10 phút</option><option value="20">20 phút</option>
+        </select>
+      </label>
+      <label><input id="realtime" type="checkbox" /> Theo nhịp phát</label>
+      <button id="run" type="button">Chạy</button>
+      <button id="copy" type="button">Copy kết quả</button>
+      <button id="clear" type="button">Xóa</button>
+    </div>
+    <table>
+      <thead><tr><th>Thread</th><th>Văn bản</th><th>RTF</th><th>Âm thanh đầu</th><th>ms/frame: acoustic / logits / backbone / codec</th><th>CPU</th><th>MB</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <pre id="out"></pre>
+  </body>
+</html>
