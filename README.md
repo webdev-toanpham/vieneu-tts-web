@@ -2,7 +2,9 @@
 
 [VieNeu-TTS](https://github.com/pnnbao97/VieNeu-TTS) v3 Turbo — Vietnamese text-to-speech — running entirely in the browser: no server, no Python. The model runs in Web Workers, on WebAssembly SIMD kernels of its own (no ONNX Runtime): its int8 layers read each prompt at once, then generate frame by frame, with the audio codec beside them; the text side of VieNeu (normalization of numbers, dates, money, units, URLs…, phonemization, chunking, pauses) is ported to TypeScript, with [sea-g2p](https://github.com/pnnbao97/sea-g2p) compiled to WebAssembly.
 
-> **Tiếng Việt:** Chạy giọng đọc VieNeu-TTS v3 Turbo ngay trong trình duyệt, không cần máy chủ, trên máy tính lẫn điện thoại: chỉ cần trình duyệt có WebAssembly SIMD (Chrome/Edge 91+, Firefox 114+, Safari 16.4+), không bắt buộc cross-origin isolation, ~350–500 MB bộ nhớ. Lần đầu tải ~272 MB model (giữ lại trong bộ nhớ đệm của trình duyệt). Trên Chrome máy Mac M4: tạo giọng nhanh gấp ~10 lần thời gian nói, phát sau ~0.2 s. Máy chậm hơn tốc độ đọc thì `StreamPlayer` đệm vừa đủ một lần rồi phát liền mạch. Để đỡ tốn pin trên điện thoại: phát bằng `StreamPlayer` và gọi `synthesize` với `realtime: true` (tạo giọng theo nhịp phát, xem [Battery](#battery)). Trang `demo/bench.html` đo tốc độ và có chế độ đo pin.
+> **Tiếng Việt:** Chạy giọng đọc VieNeu-TTS v3 Turbo ngay trong trình duyệt, không cần máy chủ, trên máy tính lẫn điện thoại: chỉ cần trình duyệt có WebAssembly SIMD (Chrome/Edge 91+, Firefox 114+, Safari 16.4+), không bắt buộc cross-origin isolation, ~350–500 MB bộ nhớ. Lần đầu tải ~272 MB model (giữ lại trong bộ nhớ đệm của trình duyệt). Trên Chrome máy Mac M4: tạo giọng nhanh gấp ~10 lần thời gian nói, phát sau ~0.2 s. Máy chậm hơn tốc độ đọc thì `StreamPlayer` đệm vừa đủ một lần rồi phát liền mạch. Để đỡ tốn pin trên điện thoại: phát bằng `StreamPlayer` và gọi `synthesize` với `realtime: true` (tạo giọng theo nhịp phát, xem [Battery](#battery)). Trang `demo/bench.html` đo tốc độ và có chế độ đo pin. Dùng thử ngay: [webdev-toanpham.github.io/vieneu-tts-web](https://webdev-toanpham.github.io/vieneu-tts-web/).
+
+**Live demo: [webdev-toanpham.github.io/vieneu-tts-web](https://webdev-toanpham.github.io/vieneu-tts-web/)** (and its [benchmark](https://webdev-toanpham.github.io/vieneu-tts-web/bench.html), with a battery test). The first visit downloads the model, ~272 MB.
 
 **Status: experimental.** Measured in Chrome on an Apple M4 Mac mini, long text (~19 s of speech), model loaded from the cache:
 
@@ -179,6 +181,7 @@ npm install
 npm test               # unit tests; the comparisons with VieNeu need the data below
 npm run test-data      # downloads the dictionary, heads and backbone (223 MB) into .test-data/
 npm run demo           # demo page at http://localhost:5173, benchmark (and battery test) at /bench.html
+npm run demo:build     # the same as static files in demo/dist (what GitHub Pages serves)
 npm run build          # dist/
 ```
 
