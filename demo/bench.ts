@@ -5,8 +5,10 @@
 // results are kept in localStorage: when a phone kills the page (out of memory), the run
 // shows as crashed rather than taking the earlier results with it.
 //   ?threads=2&length=medium   preselect      &run   run once on load
-//   ?local       model files from /models/ (copies in demo/public/models/), not cached
-//   ?cache=name  with ?local: cache them, in Cache API bucket bench-<name>
+//   ?pack=URL    the model pack from there (default: model/ next to the page); ?pack=0: no pack,
+//                the models' own files (twice the download)
+//   ?local       the models' own files from /models/ (copies in demo/public/models/), not cached
+//   ?cache=name  downloads kept in Cache API bucket bench-<name> (with ?local: kept at all)
 //   ?prefill=worker|local   where the prompts are read (default: by the device's memory)
 //   ?relaxed=0   the plain kernels, as in browsers without relaxed SIMD
 //   ?kernel=dot16|extmul|extmul2|rdot7|rdot8   that int8 kernel, if it runs here (default: the fastest), to compare
@@ -14,7 +16,8 @@
 //   ?minutes=10  a battery test: sentence after sentence until that many minutes of speech, each
 //                given the time it takes to play. Note the battery before and after (Chrome
 //                reads it itself), with and without ?realtime.
-//   ?report=URL  each result is also POSTed there (a collector on the computer, for a phone's)
+//   ?report=URL  each result, and each line of the log, is also POSTed there (a collector on the
+//                computer, for a phone's)
 import { MODEL_FILES, VieneuTTS, supportIssue, type ModelFileName, type SpeechStats } from '../src/index';
 import { RELAXED_SIMD, bestInt8Kernel, type Int8Kernel } from '../src/simd';
 import { isolate } from './isolate';
@@ -80,6 +83,9 @@ const log = (s: string) => {
   out.textContent += s + '\n';
   saved.log = [...saved.log, s].slice(-200);
   save(saved);
+  // To the collector too, line by line: what a page that dies or hangs got to.
+  const report = params.get('report');
+  if (report) navigator.sendBeacon(report, JSON.stringify({ log: s }));
 };
 
 const kernel = (['dot16', 'extmul', 'extmul2', 'rdot7', 'rdot8'] as const).find((k) => k === params.get('kernel')) as Int8Kernel | undefined;
@@ -189,20 +195,25 @@ async function bench(config: Config): Promise<Result> {
     ? (Object.fromEntries(Object.entries(MODEL_FILES).map(([k, f]) => [k, `/models/${f.url.split('/').pop()}`])) as Partial<Record<ModelFileName, string>>)
     : undefined;
   log(`— threads ${config.threads}, ${config.length} text`);
+  let read = 0;
   const tts = new VieneuTTS({
     threads,
     prefillWorker: params.has('prefill') ? params.get('prefill') === 'worker' : undefined,
     relaxedSimd: params.get('relaxed') !== '0',
     int8Kernel: kernel,
+    modelBase: files || params.get('pack') === '0' ? null : params.get('pack') || './model/',
     files,
-    cacheName: files && !params.has('cache') ? null : files ? `bench-${params.get('cache')}` : undefined,
-    onProgress: ({ loaded, total }) => (run.textContent = `Đang tải ${Math.floor((loaded / total) * 100)}%`),
+    cacheName: params.has('cache') ? `bench-${params.get('cache')}` : files ? null : undefined,
+    onProgress: ({ loaded, total }) => {
+      read = total;
+      run.textContent = `Đang tải ${Math.floor((loaded / total) * 100)}%`;
+    },
   });
   try {
     let t = performance.now();
     await tts.load();
     const loadMs = Math.round(performance.now() - t);
-    log(`loaded in ${loadMs} ms; memory ${await memoryMB()} MB`);
+    log(`loaded in ${loadMs} ms (${(read / 1e6).toFixed(1)} MB read); memory ${await memoryMB()} MB`);
     run.textContent = 'Đang đo…';
     // A short sentence first: the first run of each graph is slower.
     await tts.synthesize('Xin chào.');
@@ -214,6 +225,7 @@ async function bench(config: Config): Promise<Result> {
     return {
       ...config,
       loadMs,
+      readMB: +(read / 1e6).toFixed(1),
       audioS: +seconds.toFixed(1),
       ms: Math.round(stats.ms),
       idleMs: Math.round(stats.idleMs),

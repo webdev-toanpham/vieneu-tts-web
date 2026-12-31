@@ -23,6 +23,8 @@ const threads = Number(new URLSearchParams(location.search).get('threads')) || u
 
 const tts = new VieneuTTS({
   threads,
+  // The model pack next to the page (vite.config.js); the models' own files if it is not there.
+  modelBase: './model/',
   onProgress: ({ loaded, total }) => {
     progress.hidden = loaded >= total;
     progress.max = total;
