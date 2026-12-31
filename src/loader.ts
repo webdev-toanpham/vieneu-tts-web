@@ -11,6 +11,10 @@
 // A download that breaks on the way is an error either way: loading again goes on from
 // what the cache has.
 //
+// Two parts are downloaded at a time, the one being read and the next, and the host is asked
+// for the headers of the others when the first is read, so that it has them ready (AT_ONCE
+// and warm() say why).
+//
 // A part is kept in the cache inflated (under its URL with "?inflated": 188 MB of them,
 // for 135 MB downloaded; the models' own files are 272 MB): the model then starts without
 // inflating anything again, as soon as from those files (0.7 s on an M4, where inflating
@@ -40,7 +44,7 @@ export interface SourceOptions {
   onProgress?(loaded: number, total: number): void;
   /** Told when the pack is given up for the models' own files. */
   warn?(message: string): void;
-  /** How long a part's host has to answer, ms, before the pack is given up (20 s by default). */
+  /** How long a part's answer is waited for with nothing coming from the pack's host, ms, before the pack is given up (20 s by default). */
   timeout?: number;
   fetch?: typeof fetch;
   /** Other files than PACK_FILES and MODEL_FILES (tests). */
@@ -54,6 +58,21 @@ type FilesOf<G extends PackGroupName> = (typeof GROUP_FILES)[G][number];
 export type GroupContent<G extends PackGroupName> = { pack: PackGroup; files?: undefined } | { pack?: undefined; files: Record<FilesOf<G>, Uint8Array> };
 
 const GROUPS = Object.keys(GROUP_FILES) as PackGroupName[];
+/**
+ * Parts downloaded at a time: the one being read, and the next. A host may fetch a file from
+ * its origin whole before it sends any of it (GitHub Pages does, for a file nobody asked for
+ * in the last 10 minutes: 1.5 s for a part of 19 MB, which one part after the other adds up
+ * to more than the download itself on a fast line). Asked for while the part before it
+ * downloads, the next part is on its way when its turn comes. No more than two: they share
+ * the line, and a connection that breaks loses what it had of each.
+ */
+const AT_ONCE = 2;
+/**
+ * Parts whose headers the host is asked for at a time (warm()): with the two downloading, no
+ * more than the six connections a browser opens to a host that speaks HTTP/1.1, so that these
+ * requests never stand in the way of a download.
+ */
+const WARMING = 4;
 /** A part's file name: its name, a hash of its bytes. */
 const PART_NAME = /^[a-z]+\d*-[0-9a-f]{10}\.bin$/;
 /** What a part is kept under in the cache: not the bytes its URL gives, but what they inflate to. */
@@ -61,6 +80,12 @@ export const inflated = (url: string): string => `${url}?inflated`;
 const nameOf = (url: string) => url.split('/').pop() ?? url;
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
 const ignore = () => undefined;
+
+/** The download of a part, and what stops it. */
+interface Download {
+  bytes: Promise<Uint8Array>;
+  abort: AbortController;
+}
 
 /** The pack was given up already (and that was said): this group's parts are not asked for. */
 class NotThere extends BadPart {
@@ -82,6 +107,22 @@ export class ModelSource {
   private readonly plan = new Map<PackGroupName, { pack: boolean; cached: boolean; bytes: number; read: number }>();
   /** The pack was not where it should be: nothing more is asked of its host. */
   private down = false;
+  /** The parts to download, in the order they will be read: each is asked for ahead of its turn. */
+  private readonly queue: Array<{ part: PackFile; group: PackGroupName }> = [];
+  /** Parts asked for ahead of their turn, by file: read when it comes. */
+  private readonly ahead = new Map<string, Download>();
+  /** Downloads of parts going on, or done and not read yet: AT_ONCE at most, but for groups read at the same time. */
+  private window = 0;
+  /** The host was asked for the headers of the parts to come (warm()). */
+  private warmed = false;
+  /** A download failed: no other part is asked for ahead of its turn. */
+  private held = false;
+  /** What stops each request going on: the downloads, and the headers asked for ahead. */
+  private readonly flying = new Set<AbortController>();
+  /** When the pack's host last sent something (bytes of a part), on performance.now()'s clock. */
+  private heard = 0;
+  /** Parts being written to the cache, by their name there. */
+  private readonly writes = new Map<string, Promise<unknown>>();
 
   private constructor(private readonly options: SourceOptions) {
     const base = options.modelBase === undefined ? MODEL_BASE : options.modelBase;
@@ -101,6 +142,8 @@ export class ModelSource {
       // The models' own files, if the cache has those and not the parts: nothing to download.
       const pack = parts.length > 0 && (cached || !(await source.has(GROUP_FILES[group].map((name) => source.file(name).url))));
       source.plan.set(group, { pack, cached, bytes: pack ? sum(parts) : source.originalBytes(group), read: 0 });
+      // To download: its parts that the cache does not have.
+      if (pack) for (const part of parts) if (!source.hits.has(inflated(source.base + part.file))) source.queue.push({ part, group });
     }
     return source;
   }
@@ -123,11 +166,16 @@ export class ModelSource {
         // Said once: the groups after the first to fail are not even asked for.
         if (!(err instanceof NotThere)) this.options.warn?.(`the model pack cannot be used (${group}: ${err.message}): the model's own files are read instead`);
         this.down = true;
+        this.stop();
         // What was read of the parts was read; the files' bytes are still to read.
         plan.pack = false;
         plan.bytes = plan.read + this.originalBytes(group);
         // Parts that are not what they should be are of no use in the cache.
-        for (const part of this.parts(group)) await this.cache?.delete(inflated(this.base + part.file)).catch(ignore);
+        for (const part of this.parts(group)) {
+          const kept = inflated(this.base + part.file);
+          await this.writes.get(kept); // (one that came whole ahead of its turn, still being written)
+          await this.cache?.delete(kept).catch(ignore);
+        }
       }
     }
     const files = {} as Record<FilesOf<G>, Uint8Array>;
@@ -194,44 +242,165 @@ export class ModelSource {
   /** A part of the pack, inflated: from the cache, else downloaded (and kept there, inflated). */
   private async part(part: PackFile, group: PackGroupName): Promise<Uint8Array> {
     const url = this.base + part.file;
-    const hit = await this.cached(inflated(url));
-    if (hit) {
-      const buf = await hit.arrayBuffer().catch(() => null);
-      if (buf?.byteLength === part.rawSize) {
-        this.count(group, part.size);
-        return new Uint8Array(buf);
+    // Its turn has come: from here on it is not asked for ahead. If it was, that download is the part
+    // (the cache may well have it already, from that very download).
+    let download = this.ahead.get(part.file);
+    this.ahead.delete(part.file);
+    const queued = this.queue.findIndex((q) => q.part === part);
+    if (queued >= 0) {
+      // The parts after it are the next to ask for; those before it (groups not read in the order given) after them.
+      const before = this.queue.splice(0, queued + 1);
+      before.pop();
+      this.queue.push(...before);
+    }
+    if (!download) {
+      await this.writes.get(inflated(url)); // (read a moment ago, and still on its way to the cache)
+      const hit = await this.cached(inflated(url));
+      if (hit) {
+        const buf = await hit.arrayBuffer().catch(() => null);
+        if (buf?.byteLength === part.rawSize) {
+          this.count(group, part.size);
+          this.pump(); // (the parts that the cache does not have are on their way meanwhile)
+          return new Uint8Array(buf);
+        }
+        // A write the browser cut short: gone, and downloaded again.
+        await this.cache?.delete(inflated(url)).catch(ignore);
       }
-      // A write the browser cut short: gone, and downloaded again.
-      await this.cache?.delete(inflated(url)).catch(ignore);
+      if (this.down) throw new NotThere();
+      download = this.begin(part, group);
     }
-    if (this.down) throw new NotThere();
-    const abort = new AbortController();
-    const timer = setTimeout(() => abort.abort(), this.options.timeout ?? 20_000);
-    let res: Response;
+    this.pump(); // (the first part read is what starts the downloads: with it, the part after it)
     try {
-      res = await this.fetch(url, { signal: abort.signal });
-    } catch (err) {
-      throw new BadPart(`no answer for ${part.file}: ${messageOf(err)}`);
+      return await download.bytes;
     } finally {
-      clearTimeout(timer);
+      // Its place goes to the part after those asked for.
+      this.window--;
+      this.pump();
     }
-    if (!res.ok || !res.body) {
-      abort.abort();
-      throw new BadPart(`HTTP ${res.status} for ${part.file}`);
+  }
+
+  /** Asks for the next parts of the queue, as many as may be downloading at a time. */
+  private pump(): void {
+    if (this.down || this.held) return;
+    while (this.queue.length > 0 && this.window < AT_ONCE) {
+      const { part, group } = this.queue.shift()!;
+      this.ahead.set(part.file, this.begin(part, group));
     }
-    let bytes: Uint8Array;
+    this.warm();
+  }
+
+  /**
+   * Asks the host for the headers of the parts whose turn is yet to come, from when the first
+   * downloads start. A host that fetches a file from its origin before it sends any of it
+   * (AT_ONCE) then fetches several at the same time, and has each ready when it is asked for:
+   * GitHub Pages has the ten parts within 2 to 3 s, where it took 1.5 s for each in its turn
+   * (a first load on a 300 Mbit/s line: 5 s, where it took 15). What the host answers does not
+   * matter, nor whether it does: after the time it has to answer, the request is let go of.
+   */
+  private warm(): void {
+    if (this.warmed || this.queue.length === 0) return;
+    this.warmed = true;
+    const parts = this.queue.map((q) => q.part);
+    const next = (): void => {
+      // The next part that no download has been started for meanwhile (none, once the pack is given up).
+      let part = parts.shift();
+      while (part && !this.queue.some((q) => q.part === part)) part = parts.shift();
+      if (!part) return;
+      const abort = new AbortController();
+      this.flying.add(abort);
+      const timer = setTimeout(() => abort.abort(), this.options.timeout ?? 20_000);
+      void this.fetch(this.base + part.file, { method: 'HEAD', signal: abort.signal })
+        .catch(ignore)
+        .then(() => {
+          clearTimeout(timer);
+          this.flying.delete(abort);
+          next();
+        });
+    };
+    for (let i = 0; i < WARMING; i++) next();
+  }
+
+  /** Starts the download of a part: failed or not, it is told to whoever reads the part. */
+  private begin(part: PackFile, group: PackGroupName): Download {
+    this.window++;
+    const abort = new AbortController();
+    const bytes = this.download(part, group, abort);
+    bytes.catch(ignore);
+    return { bytes, abort };
+  }
+
+  /** Lets go of the parts asked for ahead of their turn, and asks for no other. */
+  private letGo(): void {
+    this.queue.length = 0;
+    for (const { abort } of this.ahead.values()) abort.abort();
+    this.ahead.clear();
+  }
+
+  /** Stops everything asked of the pack's host: the pack is given up. */
+  private stop(): void {
+    this.letGo();
+    for (const abort of this.flying) abort.abort();
+  }
+
+  /** A part of the pack downloaded, inflated as it comes, and kept in the cache once whole. */
+  private async download(part: PackFile, group: PackGroupName, abort: AbortController): Promise<Uint8Array> {
+    const url = this.base + part.file;
+    this.flying.add(abort);
     try {
-      bytes = await inflate(res.body, part.size, part.rawSize, (n) => this.count(group, n));
+      // The host has so long to answer, counted from when it last sent something: on a slow line, the
+      // answer for this part may come behind what is on its way of the part before it.
+      const limit = this.options.timeout ?? 20_000;
+      const asked = performance.now();
+      let timer: ReturnType<typeof setTimeout>;
+      const wait = (ms: number): void => {
+        timer = setTimeout(() => {
+          const left = limit - (performance.now() - Math.max(asked, this.heard));
+          if (left > 0) wait(left);
+          else abort.abort();
+        }, ms);
+      };
+      wait(limit);
+      let res: Response;
+      try {
+        res = await this.fetch(url, { signal: abort.signal });
+      } catch (err) {
+        throw new BadPart(`no answer for ${part.file}: ${messageOf(err)}`);
+      } finally {
+        clearTimeout(timer!);
+      }
+      if (!res.ok || !res.body) throw new BadPart(`HTTP ${res.status} for ${part.file}`);
+      let bytes: Uint8Array;
+      try {
+        bytes = await inflate(res.body, part.size, part.rawSize, (n) => {
+          if (abort.signal.aborted) return;
+          this.heard = performance.now();
+          this.count(group, n);
+        });
+      } catch (err) {
+        if (err instanceof CutShort) throw new Error(`Tải ${part.file} không trọn vẹn (${err.received}/${err.size} byte)`);
+        if (err instanceof BadPart) throw new BadPart(`${part.file}: ${err.message}`);
+        throw err;
+      }
+      // Kept once it is known to be whole (gzip's own check). A copy of its own (the Blob):
+      // the bytes returned may be handed over to another worker before the cache has them.
+      const kept = inflated(url);
+      const write = this.cache?.put(kept, new Response(new Blob([bytes as Uint8Array<ArrayBuffer>]))).catch(ignore);
+      if (write) {
+        this.writes.set(kept, write);
+        void write.then(() => this.writes.get(kept) === write && this.writes.delete(kept));
+      }
+      return bytes;
     } catch (err) {
-      abort.abort();
-      if (err instanceof CutShort) throw new Error(`Tải ${part.file} không trọn vẹn (${err.received}/${err.size} byte)`);
-      if (err instanceof BadPart) throw new BadPart(`${part.file}: ${err.message}`);
+      abort.abort(); // (whatever was still coming of it)
+      if (this.down) throw new NotThere(); // stopped with the pack given up
+      // Told when the part's turn comes; meanwhile no other part is asked for ahead of its turn.
+      this.held = true;
+      // A download that breaks while it is being read fails the load: nothing asked for ahead goes on behind it.
+      if (!(err instanceof BadPart) && !this.ahead.has(part.file)) this.letGo();
       throw err;
+    } finally {
+      this.flying.delete(abort);
     }
-    // Kept once it is known to be whole (gzip's own check). A copy of its own (the Blob):
-    // the bytes returned may be handed over to another worker before the cache has them.
-    void this.cache?.put(inflated(url), new Response(new Blob([bytes as Uint8Array<ArrayBuffer>]))).catch(ignore);
-    return bytes;
   }
 
   /** One of the models' own files: from the cache, else downloaded (and kept there as it comes). */

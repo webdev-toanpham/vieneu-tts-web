@@ -30,6 +30,7 @@ function modelPack() {
     }
     res.setHeader('Content-Type', 'application/octet-stream');
     res.setHeader('Content-Length', statSync(file).size);
+    if (req.method === 'HEAD') return res.end(); // (the library asks for the headers of the parts to come)
     createReadStream(file).pipe(res);
   };
   return {
