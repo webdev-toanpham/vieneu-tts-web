@@ -69,6 +69,81 @@ const ATTENTION_ROWS = 16;
 const prefillFloats = (rows: number, H: number, qkv: number, ff: number, cap16: number, headDim: number) =>
   rows * (3 * H + qkv + ff + Math.max(H, ff) / 2) + ATTENTION_ROWS * cap16 + GU_ROWS * 2 * ff + 2 * headDim * cap16 + 10 * 4;
 
+/** A layer's weights as the model has them (the graphs' int8 matrices, their scales, the norms). */
+export interface BackboneLayerWeights {
+  q: Int8Weights;
+  k: Int8Weights;
+  v: Int8Weights;
+  o: Int8Weights;
+  gate: Int8Weights;
+  up: Int8Weights;
+  down: Int8Weights;
+  inNorm: Float32Array;
+  qNorm: Float32Array;
+  kNorm: Float32Array;
+  postNorm: Float32Array;
+}
+
+/** The backbone's weights: from its ONNX graph and data (backboneWeights) or from the model pack (pack.ts). */
+export interface BackboneWeights {
+  layers: BackboneLayerWeights[];
+  finalNorm: Float32Array;
+  /** The rotary frequencies, headDim / 2 of them. */
+  invFreq: Float32Array;
+}
+
+/**
+ * The weights of the backbone graph `model` (the prefill or the decode graph: the same
+ * weights), whose external ones are in `data` (vieneu_backbone_shared.data): the int8
+ * matrices are views of `data`, not copies.
+ */
+export function backboneWeights(model: Uint8Array, data: Uint8Array, layers: number, headDim: number): BackboneWeights {
+  const tensors = readTensors(model);
+  const nodes = readNodes(model);
+  const bytesOf = (t: OnnxTensor): Uint8Array => {
+    if (!t.external) return t.bytes;
+    const [, offset, length] = t.external.split(':').map(Number);
+    return data.subarray(offset, offset + length);
+  };
+  const get = (name: string) => {
+    const t = tensors.get(name);
+    if (!t) throw new Error(`backbone: ${name} missing`);
+    return { ...t, bytes: bytesOf(t), external: null };
+  };
+  const weightOf = (module: string): Int8Weights => {
+    const node = nodes.find((n) => n.op === 'MatMulInteger' && n.outputs[0].startsWith(`/${module}/`));
+    if (!node) throw new Error(`backbone: no ${module} MatMul`);
+    const w = get(node.inputs[1]);
+    if (int8s(get(node.inputs[3])).some((z) => z !== 0)) throw new Error(`backbone: ${module} has a zero point`);
+    return { w: int8s(w), k: w.dims[0], n: w.dims[1], scale: floats(get(node.inputs[1].replace(/_quantized$/, '_scale'))) };
+  };
+  // The rotary frequencies: the graph's Constant of [1, 1, headDim / 2].
+  const inv = [...tensors.values()].filter((t) => t.dims.join() === `1,1,${headDim / 2}` && t.type === 1);
+  if (inv.length !== 1) throw new Error('backbone: rotary frequencies not found');
+  return {
+    layers: Array.from({ length: layers }, (_, i) => {
+      const sfx = i ? `_${i}` : '';
+      return {
+        q: weightOf(`q_proj${sfx}`),
+        k: weightOf(`k_proj${sfx}`),
+        v: weightOf(`v_proj${sfx}`),
+        o: weightOf(`o_proj${sfx}`),
+        gate: weightOf(`mlp/gate_proj${sfx}`),
+        up: weightOf(`mlp/up_proj${sfx}`),
+        down: weightOf(`mlp/down_proj${sfx}`),
+        inNorm: floats(get(`c.layers.${i}.input_layernorm.weight`)),
+        qNorm: floats(get(`c.layers.${i}.self_attn.q_norm.weight`)),
+        kNorm: floats(get(`c.layers.${i}.self_attn.k_norm.weight`)),
+        postNorm: floats(get(`c.layers.${i}.post_attention_layernorm.weight`)),
+      };
+    }),
+    finalNorm: floats(get('c.norm.weight')),
+    invFreq: floats(inv[0]),
+  };
+}
+
+const MATRICES = ['q', 'k', 'v', 'o', 'gate', 'up', 'down'] as const;
+
 interface Layer {
   inNorm: Float32Array;
   qNorm: Float32Array;
@@ -157,45 +232,21 @@ export class BackboneDecoder {
    * weights) whose external weights are `data` (vieneu_backbone_shared.data).
    */
   static load(model: Uint8Array, data: Uint8Array, shape: BackboneShape): BackboneDecoder {
-    const tensors = readTensors(model);
-    const nodes = readNodes(model);
-    const bytesOf = (t: OnnxTensor): Uint8Array => {
-      if (!t.external) return t.bytes;
-      const [, offset, length] = t.external.split(':').map(Number);
-      return data.subarray(offset, offset + length);
-    };
-    const get = (name: string) => {
-      const t = tensors.get(name);
-      if (!t) throw new Error(`backbone: ${name} missing`);
-      return { ...t, bytes: bytesOf(t), external: null };
-    };
-    const weightOf = (module: string): Int8Weights => {
-      const node = nodes.find((n) => n.op === 'MatMulInteger' && n.outputs[0].startsWith(`/${module}/`));
-      if (!node) throw new Error(`backbone: no ${module} MatMul`);
-      const w = get(node.inputs[1]);
-      if (int8s(get(node.inputs[3])).some((z) => z !== 0)) throw new Error(`backbone: ${module} has a zero point`);
-      return { w: int8s(w), k: w.dims[0], n: w.dims[1], scale: floats(get(node.inputs[1].replace(/_quantized$/, '_scale'))) };
-    };
+    return BackboneDecoder.from(backboneWeights(model, data, shape.layers, shape.headDim), shape);
+  }
+
+  /** The decoder of `weights`, which it copies (packed for its kernel): they can go after. */
+  static from(weights: BackboneWeights, shape: BackboneShape): BackboneDecoder {
     const { layers: L, heads, kvHeads, headDim, maxPositions } = shape;
-    const weights = Array.from({ length: L }, (_, i) => {
-      const sfx = i ? `_${i}` : '';
-      return {
-        q: weightOf(`q_proj${sfx}`),
-        k: weightOf(`k_proj${sfx}`),
-        v: weightOf(`v_proj${sfx}`),
-        o: weightOf(`o_proj${sfx}`),
-        gate: weightOf(`mlp/gate_proj${sfx}`),
-        up: weightOf(`mlp/up_proj${sfx}`),
-        down: weightOf(`mlp/down_proj${sfx}`),
-      };
-    });
-    const weightBytes = weights.reduce((n, w) => n + Object.values(w).reduce((s, m) => s + m.k * m.n + 16, 0), 0);
+    if (weights.layers.length !== L) throw new Error(`backbone: ${weights.layers.length} layers, expected ${L}`);
+    const matrices = weights.layers.flatMap((w) => MATRICES.map((m) => w[m]));
+    const weightBytes = matrices.reduce((n, m) => n + m.k * m.n + 16, 0);
     const cacheFloats = 2 * L * kvHeads * maxPositions * headDim;
-    const ff = weights[0].gate.n;
+    const ff = weights.layers[0].gate.n;
     const H = heads * headDim;
     // scales, and the column sums (the byte kernels)
-    const scaleFloats = 2 * weights.reduce((n, w) => n + Object.values(w).reduce((s, m) => s + m.n + 4, 0), 0);
-    const scratchFloats = 5 * heads * headDim + (heads + 2 * kvHeads + 1) * headDim + 3 * weights[0].gate.n + roundUp16(maxPositions) + 64;
+    const scaleFloats = 2 * matrices.reduce((n, m) => n + m.n + 4, 0);
+    const scratchFloats = 5 * heads * headDim + (heads + 2 * kvHeads + 1) * headDim + 3 * ff + roundUp16(maxPositions) + 64;
     const qkvN = (heads + 2 * kvHeads) * headDim;
     const preFloats = prefillFloats(roundUp4(shape.prefillRows ?? 512), H, qkvN, ff, roundUp16(maxPositions), headDim);
     const arena = new SimdArena(weightBytes + (cacheFloats + scaleFloats + scratchFloats + preFloats) * 4 + 2 * L * 16 + 16 * 16, {
@@ -204,13 +255,13 @@ export class BackboneDecoder {
       maxK: Math.max(H, ff),
       maxN: Math.max(heads * headDim + 2 * kvHeads * headDim, 2 * ff),
       shared: shape.shared,
-      kernel: int8KernelFor(weights.flatMap((w) => Object.values(w).map((m) => m.w))),
+      kernel: int8KernelFor(matrices.map((m) => m.w)),
     });
-    const layers = weights.map((w, i): Layer => ({
-      inNorm: floats(get(`c.layers.${i}.input_layernorm.weight`)),
-      qNorm: floats(get(`c.layers.${i}.self_attn.q_norm.weight`)),
-      kNorm: floats(get(`c.layers.${i}.self_attn.k_norm.weight`)),
-      postNorm: floats(get(`c.layers.${i}.post_attention_layernorm.weight`)),
+    const layers = weights.layers.map((w): Layer => ({
+      inNorm: w.inNorm.slice(),
+      qNorm: w.qNorm.slice(),
+      kNorm: w.kNorm.slice(),
+      postNorm: w.postNorm.slice(),
       qkv: packLinear(arena, [w.q, w.k, w.v]),
       o: packLinear(arena, [w.o]),
       gu: packLinear(arena, [w.gate, w.up]),
@@ -218,10 +269,7 @@ export class BackboneDecoder {
       keys: arena.alloc(kvHeads * maxPositions * headDim),
       values: arena.alloc(kvHeads * headDim * maxPositions),
     }));
-    // The rotary frequencies: the graph's Constant of [1, 1, headDim / 2].
-    const inv = [...tensors.values()].filter((t) => t.dims.join() === `1,1,${headDim / 2}` && t.type === 1);
-    if (inv.length !== 1) throw new Error('backbone: rotary frequencies not found');
-    return new BackboneDecoder(arena, shape, layers, floats(get('c.norm.weight')), floats(inv[0]));
+    return new BackboneDecoder(arena, shape, layers, weights.finalNorm.slice(), weights.invFreq.slice());
   }
 
   /** Its int8 kernel (a pool's helpers must run the same). */
