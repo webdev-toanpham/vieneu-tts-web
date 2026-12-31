@@ -12,7 +12,7 @@ Version 2.0:
 
 - VieNeu-TTS v3 Turbo model (https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo).
   src/assets/config.json and src/assets/tokenizer.json come from its onnx_int8 export.
-  The model weights are not included; they are downloaded at run time.
+  The model weights are not included; they are downloaded at run time (below).
 
 - sea-g2p (https://github.com/pnnbao97/sea-g2p), version 0.9.1, compiled to WebAssembly
   in src/g2p/ with the changes in scripts/sea-g2p-wasm/sea-g2p-wasm.patch. Its dictionary
@@ -20,3 +20,13 @@ Version 2.0:
 
 - MOSS Audio Tokenizer Nano (https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX),
   the audio codec. Not included; downloaded at run time.
+
+What is downloaded at run time is the "model pack" (scripts/pack-model.mjs makes it;
+src/assets/pack.json lists its parts): the weights of the VieNeu-TTS v3 Turbo model and of
+the MOSS Audio Tokenizer Nano, and sea-g2p's dictionary, in another container and
+compressed. It is a modified copy of those files, redistributed under the same license:
+the model's audio embedding table is stored as int8 rows with their scales, the
+dictionary without its Thai and Indonesian tables, the codec's float32 weights rounded
+to 16 bits of mantissa, and the ONNX graphs are left out. The NOTICE.txt hosted with the
+pack says so too, with the files it is made from. Where the pack cannot be downloaded,
+those files are, unmodified, from where their authors publish them.
