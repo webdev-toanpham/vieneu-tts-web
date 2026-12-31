@@ -2,3 +2,4 @@ node_modules/
 dist/
 .test-data/
 demo/public/models
+model/
