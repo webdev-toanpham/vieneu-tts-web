@@ -1,0 +1,25 @@
+vieneu-tts-web model pack
+
+These files are the model files listed below, made smaller to download by vieneu-tts-web
+(https://github.com/webdev-toanpham/vieneu-tts-web: src/pack.ts says how, scripts/pack-model.mjs
+makes them). They hold the same weights in another container, gzip-compressed, with these
+changes:
+- the heads' audio embedding table is stored as the int8 rows the library computes from it;
+- the dictionary is stored without its Thai and Indonesian tables;
+- the audio codec's float32 weights are rounded to 16 bits of mantissa;
+- the ONNX graphs themselves are left out (the library does not run them).
+Everything else is, bit for bit, what the files below hold.
+
+- https://raw.githubusercontent.com/pnnbao97/sea-g2p/v0.9.1/python/sea_g2p/sea_g2p.bin
+- https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo/resolve/61b85e3d937fbbacb387714180e8182823512523/onnx_int8/vieneu_v3_heads.npz
+- https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo/resolve/61b85e3d937fbbacb387714180e8182823512523/onnx_int8/vieneu_backbone_shared.data
+- https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo/resolve/61b85e3d937fbbacb387714180e8182823512523/onnx_int8/vieneu_prefill.onnx
+- https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo/resolve/61b85e3d937fbbacb387714180e8182823512523/onnx_int8/vieneu_acoustic_cached.onnx
+- https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX/resolve/ceff0d0749bfb3fa2d61149794ec6feef0d1e1ae/codec_browser_onnx_meta.json
+- https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX/resolve/ceff0d0749bfb3fa2d61149794ec6feef0d1e1ae/moss_audio_tokenizer_decode_step.onnx
+- https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX/resolve/ceff0d0749bfb3fa2d61149794ec6feef0d1e1ae/moss_audio_tokenizer_decode_shared.data
+
+VieNeu-TTS v3 Turbo (https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo), the MOSS Audio
+Tokenizer Nano (https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX) and sea-g2p
+(https://github.com/pnnbao97/sea-g2p) are licensed under the Apache License, Version 2.0, and so
+are these files: see LICENSE.txt beside this file, or http://www.apache.org/licenses/LICENSE-2.0
