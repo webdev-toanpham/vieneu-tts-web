@@ -19,8 +19,9 @@
 //   With relaxed SIMD the fp32 products fuse their multiply-adds (x1.7), which Safari on
 //   iOS 26 does not have.
 
-import { MossDecoder } from './moss';
+import type { CodecWeights, MossDecoder } from './moss';
 import type { Int8Kernel } from './simd';
+import { transferables } from './transfer';
 
 /** The streaming decoder's state tensors (codec_browser_onnx_meta.json, streaming_decode). */
 export interface CodecSpec {
@@ -93,9 +94,7 @@ export class LocalCodec implements Codec {
 export type CodecRequest =
   | {
       type: 'init';
-      model: ArrayBuffer;
-      data: ArrayBuffer;
-      spec: CodecSpec;
+      weights: CodecWeights;
       /** Most frames a call decodes. */
       maxFrames: number;
       /** The model worker's int8 kernel (simd.ts useInt8Kernel): with a relaxed one, sgemm fuses its multiply-adds. */
@@ -120,7 +119,7 @@ export class CodecWorker implements Codec {
   private constructor(private readonly worker: Worker) {}
 
   /**
-   * Starts `worker` (codec-worker.ts) with the codec's files (handed over, not copied).
+   * Starts `worker` (codec-worker.ts) with the codec's weights (handed over, not copied).
    * `onBroken`: the worker died later (e.g. out of memory). The caller makes the worker:
    * its URL is relative to the caller's module.
    */
@@ -155,7 +154,7 @@ export class CodecWorker implements Codec {
         else reject(err);
       };
       const msg: CodecRequest = { type: 'init', ...init };
-      worker.postMessage(msg, [init.model, init.data]);
+      worker.postMessage(msg, transferables(init.weights));
     });
   }
 

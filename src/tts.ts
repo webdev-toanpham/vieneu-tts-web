@@ -32,11 +32,26 @@ export interface VieneuOptions {
    * 'extmul2' with plain SIMD, 'rdot7' or 'rdot8' with relaxed SIMD.
    */
   int8Kernel?: Int8Kernel;
-  /** Other URLs for the model files (copies of the same files, e.g. on your own server). */
+  /**
+   * Where the model pack is: the URL of a folder holding a copy of its parts (PACK_FILES;
+   * `npm run pack` makes them), e.g. on your own server. Default: MODEL_BASE. `null`: no
+   * pack, the models' own files are downloaded (MODEL_FILES: twice the size).
+   */
+  modelBase?: string | null;
+  /**
+   * Other URLs for the models' own files (copies of the same files, e.g. on your own
+   * server). They are what is read where the pack cannot be had; and a file given a URL
+   * here is read from it rather than from the default pack (give `modelBase` too for a pack
+   * of your own).
+   */
   files?: Partial<Record<ModelFileName, string>>;
   /** Cache API bucket the downloads are kept in; `null` downloads them every time. */
   cacheName?: string | null;
-  /** Download progress, in bytes, while the model loads (only the first time it is downloaded). */
+  /**
+   * Download progress, in bytes, while the model loads (from the cache too: then at once).
+   * `total` is known from the start, and changes only if the pack has to be given up for the
+   * models' own files.
+   */
   onProgress?: (progress: { loaded: number; total: number }) => void;
 }
 
@@ -173,7 +188,9 @@ export class VieneuTTS {
       this.reset(new Error(e.message || 'VieNeu worker failed'));
     };
     const { threads = defaultThreads(), prefillWorker, relaxedSimd, int8Kernel, files, cacheName = CACHE_NAME } = this.options;
-    this.post(worker, { type: 'init', config: { threads, prefillWorker, relaxedSimd, int8Kernel, files, cacheName } });
+    // A relative place for the pack is the page's, not the worker's.
+    const modelBase = typeof this.options.modelBase === 'string' ? new URL(this.options.modelBase, typeof document === 'undefined' ? location.href : document.baseURI).href : this.options.modelBase;
+    this.post(worker, { type: 'init', config: { threads, prefillWorker, relaxedSimd, int8Kernel, modelBase, files, cacheName } });
     this.worker = worker;
     return worker;
   }
