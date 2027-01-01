@@ -40,7 +40,7 @@ What makes it faster, where available:
 Not on npm yet: install it from GitHub, at a release tag. npm builds `dist/` while installing.
 
 ```bash
-npm install github:webdev-toanpham/vieneu-tts-web#v0.5.0
+npm install github:webdev-toanpham/vieneu-tts-web#v0.6.0
 ```
 
 ## Usage
