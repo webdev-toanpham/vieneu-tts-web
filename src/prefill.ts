@@ -6,9 +6,10 @@
 // - in the model's worker, into the backbone's own cache, between the chunks: one copy of
 //   the weights, for devices short of memory (and where a worker cannot start another).
 
-import type { BackboneDecoder, BackboneShape } from './backbone';
+import type { BackboneDecoder, BackboneShape, BackboneWeights } from './backbone';
 import { Pool } from './pool';
 import type { Int8Kernel } from './simd';
+import { transferables } from './transfer';
 
 /**
  * Threads for the prefill's matrix products, `threads` in all (helpers made by `spawn`), if
@@ -96,10 +97,9 @@ export class LocalPrefill implements Prefill {
 
 // ── In a worker of its own ────────────────────────────────────────────────────────────
 
-/** What the prefill worker needs: the backbone graph (for its weights' names), its weights, its shape. */
+/** What the prefill worker needs: the backbone's weights and its shape. */
 export interface PrefillInit {
-  graph: ArrayBuffer;
-  data: ArrayBuffer;
+  weights: BackboneWeights;
   shape: BackboneShape;
   /** Threads for its matrix products (prefillThreads). */
   threads: number;
@@ -127,7 +127,7 @@ export class PrefillWorker implements Prefill {
   private constructor(private readonly worker: Worker) {}
 
   /**
-   * Starts `worker` (prefill-worker.ts) with the graph and weights (handed over, not copied).
+   * Starts `worker` (prefill-worker.ts) with the weights (handed over, not copied: they are gone here).
    * `onBroken`: the worker died later. The caller makes the worker: its URL is relative to
    * the caller's module.
    */
@@ -162,7 +162,7 @@ export class PrefillWorker implements Prefill {
         else reject(err);
       };
       const msg: PrefillRequest = { type: 'init', ...init };
-      worker.postMessage(msg, [init.graph, init.data]);
+      worker.postMessage(msg, transferables(init.weights));
     });
   }
 

@@ -67,6 +67,115 @@ interface Stage {
   invFreq: Float32Array;
 }
 
+/** A layer of one of the codec's transformers, as the model has it. */
+export interface CodecLayerWeights {
+  norm1Weight: Float32Array;
+  norm1Bias: Float32Array;
+  norm2Weight: Float32Array;
+  norm2Bias: Float32Array;
+  scale1: Float32Array;
+  scale2: Float32Array;
+  inProj: Float32Array; // [DIM][3·DIM]
+  outProj: Float32Array; // [DIM][DIM]
+  ffn0: Float32Array; // [DIM][FF]
+  ffn2: Float32Array; // [FF][DIM]
+}
+
+/** One of the codec's four transformers. */
+export interface CodecStageWeights {
+  /** Positions its layers attend to. */
+  context: number;
+  inputProj: Float32Array; // [inDim][DIM]
+  outputProj: Float32Array; // [DIM][outDim]
+  layers: CodecLayerWeights[];
+}
+
+/** The codec's weights: from its ONNX graph and data (codecWeights) or from the model pack (pack.ts). */
+export interface CodecWeights {
+  /** The 16 quantizers: codebook [1024][8], projection [512][8] and its bias [512]. */
+  codebooks: Float32Array[];
+  quantProj: Float32Array[];
+  quantBias: Float32Array[];
+  /** [768][512], and its bias. */
+  outProj: Float32Array;
+  outBias: Float32Array;
+  stages: CodecStageWeights[];
+}
+
+/**
+ * The weights of the codec's graph (`model`) and external data (`data`), copied out of them;
+ * `spec` gives the transformers' windows.
+ */
+export function codecWeights(model: Uint8Array, data: Uint8Array, spec: CodecSpec): CodecWeights {
+  const tensors = readTensors(model);
+  const nodes = readNodes(model);
+  const bytesOf = (t: OnnxTensor): Uint8Array => {
+    if (!t.external) return t.bytes;
+    const [, offset, length] = t.external.split(':').map(Number);
+    return data.subarray(offset, offset + length);
+  };
+  const get = (name: string) => {
+    const t = tensors.get(name);
+    if (!t) throw new Error(`codec: ${name} missing`);
+    return { dims: t.dims, data: new Float32Array(bytesOf(t).slice().buffer) };
+  };
+
+  // The quantizers: one Conv each (8 → 512), then output_proj (512 → 768).
+  const convs = nodes.filter((n) => n.op === 'Conv');
+  const quant = convs.slice(0, 16);
+  const last = convs[16];
+  if (convs.length !== 17 || !last) throw new Error('codec: unexpected Convs');
+  quant.forEach((n, q) => {
+    if (n.inputs[2] !== `model.quantizer.quantizers.${q}.out_proj.bias`) throw new Error('codec: quantizers out of order');
+  });
+
+  // The transformers, from the cache description: decoder index → windows of its layers.
+  const contexts = new Map<number, number[]>();
+  for (const c of spec.attention_caches) {
+    const list = contexts.get(c.decoder_index) ?? [];
+    list[c.layer_index] = c.context;
+    contexts.set(c.decoder_index, list);
+  }
+  const decoders = [...contexts.keys()].sort((p, q) => p - q);
+  // Their MatMuls with weights, in order: input_proj, (in_proj, out_proj, ffn.0, ffn.2) per layer, output_proj.
+  const matmuls = nodes.filter((n) => n.op === 'MatMul' && tensors.has(n.inputs[1])).map((n) => get(n.inputs[1]));
+  const expected = decoders.reduce((s, d) => s + 2 + 4 * contexts.get(d)!.length, 0);
+  if (matmuls.length !== expected) throw new Error(`codec: ${matmuls.length} MatMuls, expected ${expected}`);
+
+  let m = 0;
+  const stages = decoders.map((d): CodecStageWeights => {
+    const ctx = contexts.get(d)!;
+    if (ctx.some((c) => c !== ctx[0])) throw new Error('codec: windows differ within a transformer');
+    const inputProj = matmuls[m++];
+    const pre = `model.decoder.${d}.transformer.layers`;
+    const layers = Array.from({ length: ctx.length }, (_, l): CodecLayerWeights => {
+      const [inProj, outProj, ffn0, ffn2] = [matmuls[m++], matmuls[m++], matmuls[m++], matmuls[m++]];
+      if (inProj.dims.join() !== `${DIM},${3 * DIM}` || ffn0.dims.join() !== `${DIM},${FF}`) throw new Error('codec: unexpected layer shapes');
+      return {
+        norm1Weight: get(`${pre}.${l}.norm1.weight`).data,
+        norm1Bias: get(`${pre}.${l}.norm1.bias`).data,
+        norm2Weight: get(`${pre}.${l}.norm2.weight`).data,
+        norm2Bias: get(`${pre}.${l}.norm2.bias`).data,
+        scale1: get(`${pre}.${l}.layer_scale_1.scale`).data,
+        scale2: get(`${pre}.${l}.layer_scale_2.scale`).data,
+        inProj: inProj.data,
+        outProj: outProj.data,
+        ffn0: ffn0.data,
+        ffn2: ffn2.data,
+      };
+    });
+    return { context: ctx[0], inputProj: inputProj.data, outputProj: matmuls[m++].data, layers };
+  });
+  return {
+    codebooks: Array.from({ length: 16 }, (_, q) => get(`model.quantizer.quantizers.${q}.codebook.weight`).data),
+    quantProj: quant.map((n) => get(n.inputs[1]).data),
+    quantBias: quant.map((n) => get(n.inputs[2]).data),
+    outProj: get(last.inputs[1]).data,
+    outBias: get(last.inputs[2]).data,
+    stages,
+  };
+}
+
 export class MossDecoder {
   private readonly codebooks: Float32Array[]; // [1024][8] each
   private readonly quantProj: Float32Array[]; // [512][8] each (Conv weights)
@@ -119,53 +228,26 @@ export class MossDecoder {
    * most `maxFrames` frames.
    */
   static load(model: Uint8Array, data: Uint8Array, spec: CodecSpec, maxFrames: number): MossDecoder {
-    const tensors = readTensors(model);
-    const nodes = readNodes(model);
-    const bytesOf = (t: OnnxTensor): Uint8Array => {
-      if (!t.external) return t.bytes;
-      const [, offset, length] = t.external.split(':').map(Number);
-      return data.subarray(offset, offset + length);
-    };
-    const get = (name: string) => {
-      const t = tensors.get(name);
-      if (!t) throw new Error(`codec: ${name} missing`);
-      return { dims: t.dims, data: new Float32Array(bytesOf(t).slice().buffer) };
-    };
+    return MossDecoder.from(codecWeights(model, data, spec), maxFrames);
+  }
 
-    // The quantizers: one Conv each (8 → 512), then output_proj (512 → 768).
-    const convs = nodes.filter((n) => n.op === 'Conv');
-    const quant = convs.slice(0, 16);
-    const last = convs[16];
-    if (convs.length !== 17 || !last) throw new Error('codec: unexpected Convs');
-    const codebooks = Array.from({ length: 16 }, (_, q) => get(`model.quantizer.quantizers.${q}.codebook.weight`).data);
-    const quantBias = quant.map((n) => get(n.inputs[2]).data);
-    const quantProj = quant.map((n) => get(n.inputs[1]).data);
-    quant.forEach((n, q) => {
-      if (n.inputs[2] !== `model.quantizer.quantizers.${q}.out_proj.bias`) throw new Error('codec: quantizers out of order');
-    });
-
-    // The transformers, from the cache description: decoder index → windows of its layers.
-    const contexts = new Map<number, number[]>();
-    for (const c of spec.attention_caches) {
-      const list = contexts.get(c.decoder_index) ?? [];
-      list[c.layer_index] = c.context;
-      contexts.set(c.decoder_index, list);
-    }
-    const decoders = [...contexts.keys()].sort((p, q) => p - q);
-    // Their MatMuls with weights, in order: input_proj, (in_proj, out_proj, ffn.0, ffn.2) per layer, output_proj.
-    const matmuls = nodes.filter((n) => n.op === 'MatMul' && tensors.has(n.inputs[1])).map((n) => get(n.inputs[1]));
-    const expected = decoders.reduce((s, d) => s + 2 + 4 * contexts.get(d)!.length, 0);
-    if (matmuls.length !== expected) throw new Error(`codec: ${matmuls.length} MatMuls, expected ${expected}`);
-
+  /** The decoder of `weights` (which it copies: they can go after), for calls of at most `maxFrames` frames. */
+  static from(weights: CodecWeights, maxFrames: number): MossDecoder {
+    if (weights.codebooks.length !== 16 || weights.quantProj.length !== 16 || weights.quantBias.length !== 16) throw new Error('codec: 16 quantizers expected');
+    if (weights.outProj.length !== 768 * 512) throw new Error('codec: unexpected output projection');
     // Arena: weights, caches, scratch.
-    const plan = decoders.map((d, i) => {
-      const ctx = contexts.get(d)!;
+    const plan = weights.stages.map((st, i) => {
       const rate = 4 * 2 ** i;
-      if (ctx.some((c) => c !== ctx[0])) throw new Error('codec: windows differ within a transformer');
-      return { d, layers: ctx.length, context: ctx[0], rate, cap: roundUp(ctx[0] + rate * maxFrames, 16) };
+      for (const l of st.layers)
+        if (l.inProj.length !== DIM * 3 * DIM || l.outProj.length !== DIM * DIM || l.ffn0.length !== DIM * FF || l.ffn2.length !== FF * DIM) throw new Error('codec: unexpected layer shapes');
+      return { rate, cap: roundUp(st.context + rate * maxFrames, 16) };
     });
-    const weightFloats = matmuls.reduce((s, m) => s + m.data.length + 4, 0) + 512 * 768 + 4 + plan.reduce((s, p) => s + p.layers * 2 * (DIM + 4), 0);
-    const cacheFloats = plan.reduce((s, p) => s + p.layers * 2 * (HEADS * HEAD * p.cap + 4), 0);
+    const matrixFloats = weights.stages.reduce(
+      (s, st) => s + st.inputProj.length + st.outputProj.length + 8 + st.layers.reduce((n, l) => n + l.inProj.length + l.outProj.length + l.ffn0.length + l.ffn2.length + 16, 0),
+      0,
+    );
+    const weightFloats = matrixFloats + 512 * 768 + 4 + weights.stages.reduce((s, st) => s + st.layers.length * 2 * (DIM + 4), 0);
+    const cacheFloats = weights.stages.reduce((s, st, i) => s + st.layers.length * 2 * (HEADS * HEAD * plan[i].cap + 4), 0);
     const maxS = plan[plan.length - 1].rate * maxFrames;
     const maxCap = Math.max(...plan.map((p) => p.cap));
     const scratchFloats = roundUp(maxFrames, 4) * 512 + maxS * (384 + DIM * 2 + 3 * DIM + DIM + FF + 768 + HEAD) + ATTENTION_ROWS * maxCap + roundUp(maxFrames, 4) * 768 + 16 * 12;
@@ -176,49 +258,44 @@ export class MossDecoder {
       return dst;
     };
 
-    const outW = get(last.inputs[1]).data; // [768][512][1]
+    const outW = weights.outProj; // [768][512][1]
     const outProj = arena.alloc(512 * 768);
     for (let o = 0; o < 768; o++) for (let i = 0; i < 512; i++) outProj[i * 768 + o] = outW[o * 512 + i];
 
-    let m = 0;
-    const stages = plan.map((p): Stage => {
-      const inputProj = matmuls[m++];
-      const pre = `model.decoder.${p.d}.transformer.layers`;
-      const layers = Array.from({ length: p.layers }, (_, l): Layer => {
-        const [inProj, outProjL, ffn0, ffn2] = [matmuls[m++], matmuls[m++], matmuls[m++], matmuls[m++]];
-        if (inProj.dims.join() !== `${DIM},${3 * DIM}` || ffn0.dims.join() !== `${DIM},${FF}`) throw new Error('codec: unexpected layer shapes');
-        return {
-          ln1: [get(`${pre}.${l}.norm1.weight`).data, get(`${pre}.${l}.norm1.bias`).data],
-          ln2: [get(`${pre}.${l}.norm2.weight`).data, get(`${pre}.${l}.norm2.bias`).data],
-          scale1: inArena(get(`${pre}.${l}.layer_scale_1.scale`).data),
-          scale2: inArena(get(`${pre}.${l}.layer_scale_2.scale`).data),
-          inProj: inArena(inProj.data),
-          outProj: inArena(outProjL.data),
-          ffn0: inArena(ffn0.data),
-          ffn2: inArena(ffn2.data),
-          keys: arena.alloc(HEADS * HEAD * p.cap),
-          values: arena.alloc(HEADS * p.cap * HEAD),
-        };
-      });
-      const outputProj = matmuls[m++];
-      // Rotary frequencies, as the graph computes them: exp(i · (1/64) · -ln(1e8)), base 1e4.
-      const step = f(f(1 / HEAD) * f(-18.42068099975586));
-      const invFreq = Float32Array.from({ length: HEAD / 2 }, (_, k) => f(Math.exp(f(k * step))));
-      return {
-        rate: p.rate,
-        inDim: inputProj.dims[0],
-        outDim: outputProj.dims[1],
-        context: p.context,
-        cap: p.cap,
-        inputProj: inArena(inputProj.data),
-        outputProj: inArena(outputProj.data),
-        layers,
-        used: 0,
-        offset: 0,
-        invFreq,
-      };
+    // Rotary frequencies, as the graph computes them: exp(i · (1/64) · -ln(1e8)), base 1e4.
+    const step = f(f(1 / HEAD) * f(-18.42068099975586));
+    const stages = weights.stages.map((st, i): Stage => ({
+      rate: plan[i].rate,
+      inDim: st.inputProj.length / DIM,
+      outDim: st.outputProj.length / DIM,
+      context: st.context,
+      cap: plan[i].cap,
+      inputProj: inArena(st.inputProj),
+      outputProj: inArena(st.outputProj),
+      layers: st.layers.map((l): Layer => ({
+        ln1: [l.norm1Weight.slice(), l.norm1Bias.slice()],
+        ln2: [l.norm2Weight.slice(), l.norm2Bias.slice()],
+        scale1: inArena(l.scale1),
+        scale2: inArena(l.scale2),
+        inProj: inArena(l.inProj),
+        outProj: inArena(l.outProj),
+        ffn0: inArena(l.ffn0),
+        ffn2: inArena(l.ffn2),
+        keys: arena.alloc(HEADS * HEAD * plan[i].cap),
+        values: arena.alloc(HEADS * plan[i].cap * HEAD),
+      })),
+      used: 0,
+      offset: 0,
+      invFreq: Float32Array.from({ length: HEAD / 2 }, (_, k) => f(Math.exp(f(k * step)))),
+    }));
+    const copies = (a: Float32Array[]) => a.map((x) => x.slice());
+    return new MossDecoder(arena, stages, maxFrames, {
+      codebooks: copies(weights.codebooks),
+      quantProj: copies(weights.quantProj),
+      quantBias: copies(weights.quantBias),
+      outProj,
+      outBias: weights.outBias.slice(),
     });
-    return new MossDecoder(arena, stages, maxFrames, { codebooks, quantProj, quantBias, outProj, outBias: get(last.inputs[2]).data });
   }
 
   /** A new stream (a chunk's audio): empty caches, positions from 0. */

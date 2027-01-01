@@ -18,7 +18,7 @@ self.onmessage = (e: MessageEvent<CodecRequest>) => {
   if (msg.type === 'init') {
     useInt8Kernel(msg.kernel);
     try {
-      codec = new LocalCodec(MossDecoder.load(new Uint8Array(msg.model), new Uint8Array(msg.data), msg.spec, msg.maxFrames));
+      codec = new LocalCodec(MossDecoder.from(msg.weights, msg.maxFrames));
       post({ type: 'ready' });
     } catch (err) {
       post({ type: 'init-error', message: message(err) });

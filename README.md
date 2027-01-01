@@ -2,9 +2,9 @@
 
 [VieNeu-TTS](https://github.com/pnnbao97/VieNeu-TTS) v3 Turbo — Vietnamese text-to-speech — running entirely in the browser: no server, no Python. The model runs in Web Workers, on WebAssembly SIMD kernels of its own (no ONNX Runtime): its int8 layers read each prompt at once, then generate frame by frame, with the audio codec beside them; the text side of VieNeu (normalization of numbers, dates, money, units, URLs…, phonemization, chunking, pauses) is ported to TypeScript, with [sea-g2p](https://github.com/pnnbao97/sea-g2p) compiled to WebAssembly.
 
-> **Tiếng Việt:** Chạy giọng đọc VieNeu-TTS v3 Turbo ngay trong trình duyệt, không cần máy chủ, trên máy tính lẫn điện thoại: chỉ cần trình duyệt có WebAssembly SIMD (Chrome/Edge 91+, Firefox 114+, Safari 16.4+), không bắt buộc cross-origin isolation, ~350–500 MB bộ nhớ. Lần đầu tải ~272 MB model (giữ lại trong bộ nhớ đệm của trình duyệt). Trên Chrome máy Mac M4: tạo giọng nhanh gấp ~10 lần thời gian nói, phát sau ~0.2 s. Máy chậm hơn tốc độ đọc thì `StreamPlayer` đệm vừa đủ một lần rồi phát liền mạch. Để đỡ tốn pin trên điện thoại: phát bằng `StreamPlayer` và gọi `synthesize` với `realtime: true` (tạo giọng theo nhịp phát, xem [Battery](#battery)). Trang `demo/bench.html` đo tốc độ và có chế độ đo pin. Dùng thử ngay: [webdev-toanpham.github.io/vieneu-tts-web](https://webdev-toanpham.github.io/vieneu-tts-web/).
+> **Tiếng Việt:** Chạy giọng đọc VieNeu-TTS v3 Turbo ngay trong trình duyệt, không cần máy chủ, trên máy tính lẫn điện thoại: chỉ cần trình duyệt có WebAssembly SIMD (Chrome/Edge 91+, Firefox 114+, Safari 16.4+), không bắt buộc cross-origin isolation, ~350–500 MB bộ nhớ. Lần đầu tải ~135 MB model (gói đã nén lại còn một nửa so với 272 MB của các tệp gốc, âm thanh không đổi; giữ lại trong bộ nhớ đệm của trình duyệt). Trên Chrome máy Mac M4: tạo giọng nhanh gấp ~10 lần thời gian nói, phát sau ~0.2 s. Máy chậm hơn tốc độ đọc thì `StreamPlayer` đệm vừa đủ một lần rồi phát liền mạch. Để đỡ tốn pin trên điện thoại: phát bằng `StreamPlayer` và gọi `synthesize` với `realtime: true` (tạo giọng theo nhịp phát, xem [Battery](#battery)). Trang `demo/bench.html` đo tốc độ và có chế độ đo pin. Dùng thử ngay: [webdev-toanpham.github.io/vieneu-tts-web](https://webdev-toanpham.github.io/vieneu-tts-web/).
 
-**Live demo: [webdev-toanpham.github.io/vieneu-tts-web](https://webdev-toanpham.github.io/vieneu-tts-web/)** (and its [benchmark](https://webdev-toanpham.github.io/vieneu-tts-web/bench.html), with a battery test). The first visit downloads the model, ~272 MB.
+**Live demo: [webdev-toanpham.github.io/vieneu-tts-web](https://webdev-toanpham.github.io/vieneu-tts-web/)** (and its [benchmark](https://webdev-toanpham.github.io/vieneu-tts-web/bench.html), with a battery test). The first visit downloads the model, ~135 MB.
 
 **Status: experimental.** Measured in Chrome on an Apple M4 Mac mini, long text (~19 s of speech), model loaded from the cache:
 
@@ -15,7 +15,7 @@
 | not isolated | relaxed SIMD | own worker, 1 thread | 0.11 | 0.35 s |
 | not isolated | plain SIMD | model's worker, 1 thread | 0.17 | 0.61 s |
 
-RTF is generation time over speech time (under 1: faster than speech plays). The first load downloads ~272 MB; later loads take under a second from the cache. Safari 26 on the same machine (plain SIMD, the kernels an iPhone runs; isolated, 2 threads): RTF 0.17, first audio 0.51 s. With 0.4.0, on the same machine slowed to a quarter of its speed (every thread of the browser's renderer stopped 3/4 of the time), as a stand-in for a low-end Android phone (relaxed SIMD, prompts read in the model's worker, not isolated): RTF 0.61, first audio 2.6 s. Slowed to a twelfth, speech came at 0.7× real time; `StreamPlayer` held back 1.5 s once, then played all 18 s without a gap. On an iPhone (Safari 26.5, 2 threads; one run after the other, the phone warm): 0.4.0 at RTF 0.39 with its first audio after 1.33 s, 0.5.0 at RTF 0.31 and 0.86 s (the frames' thread 22.7 → 13.8 ms a frame, the codec 25 → 21.7: the codec's thread now sets the pace).
+RTF is generation time over speech time (under 1: faster than speech plays). The first load downloads ~135 MB (the [model pack](#the-model-pack): half the models' own files); later loads take under a second from the cache. Safari 26 on the same machine (plain SIMD, the kernels an iPhone runs; isolated, 2 threads): RTF 0.17, first audio 0.51 s. With 0.4.0, on the same machine slowed to a quarter of its speed (every thread of the browser's renderer stopped 3/4 of the time), as a stand-in for a low-end Android phone (relaxed SIMD, prompts read in the model's worker, not isolated): RTF 0.61, first audio 2.6 s. Slowed to a twelfth, speech came at 0.7× real time; `StreamPlayer` held back 1.5 s once, then played all 18 s without a gap. On an iPhone (Safari 26.5, 2 threads; one run after the other, the phone warm): 0.4.0 at RTF 0.39 with its first audio after 1.33 s, 0.5.0 at RTF 0.31 and 0.86 s (the frames' thread 22.7 → 13.8 ms a frame, the codec 25 → 21.7: the codec's thread now sets the pace).
 
 ## Requirements
 
@@ -31,7 +31,7 @@ What makes it faster, where available:
   Cross-Origin-Embedder-Policy: require-corp
   ```
 
-  With `require-corp`, every cross-origin resource the page loads must allow it (CORS or `Cross-Origin-Resource-Policy`). The model's own downloads (Hugging Face, GitHub) do.
+  With `require-corp`, every cross-origin resource the page loads must allow it (CORS or `Cross-Origin-Resource-Policy`). The model's downloads do (the pack on GitHub Pages; Hugging Face and GitHub for the models' own files).
 - **Relaxed SIMD** (Chrome 114+, desktop and Android): the int8 products run 1.5–3× faster and the codec's ~1.5×; the browser is detected, nothing to set.
 - **An ARM processor** (phones, Apple Silicon): the int8 products have kernels of their own there, with and without relaxed SIMD, that take fewer instructions for the same sums (without relaxed SIMD: 3× the general kernel's speed in Chrome, 1.8× in Safari). Detected too.
 
@@ -40,7 +40,7 @@ What makes it faster, where available:
 Not on npm yet: install it from GitHub, at a release tag. npm builds `dist/` while installing.
 
 ```bash
-npm install github:webdev-toanpham/vieneu-tts-web#v0.5.0
+npm install github:webdev-toanpham/vieneu-tts-web#v0.6.0
 ```
 
 ## Usage
@@ -106,13 +106,14 @@ With `realtime` the same sentences took between as much and 15% less from one ru
 
 | Option | |
 | --- | --- |
-| `onProgress({ loaded, total })` | Download progress in bytes, while the model loads for the first time. |
+| `onProgress({ loaded, total })` | Download progress in bytes, while the model loads for the first time. `total` is known from the start (`DOWNLOAD_SIZE`), and changes only if the pack has to be given up for the models' own files. |
 | `threads` | Threads reading the prompts (their int8 matrix products). The frames are generated on one thread and the audio decoded on another (the codec's worker) either way. Default: up to 4 on a computer, 2 on a phone or tablet (an iPhone 13 Pro Max has two fast cores); always 1 when the page is not cross-origin isolated. |
 | `prefillWorker` | Read each chunk's prompt in a worker of its own, while the chunk before is generated (`true`), or in the model's worker between chunks (`false`: ~150 MB less memory, a little slower). Default: `true`, unless the browser says the device has under 4 GB of memory. |
 | `relaxedSimd` | `false` runs the plain SIMD kernels even where the browser has relaxed SIMD (as browsers without it do), to compare. Default: `true`. |
 | `int8Kernel` | The int8 kernel to run rather than the fastest of this browser and processor, to compare speeds (ignored if it cannot run here): `'dot16'`, `'extmul'` or `'extmul2'` (plain SIMD: the general one, and ARM's two), `'rdot7'` or `'rdot8'` (relaxed SIMD: the general one, and ARM's). The audio is the same with all. |
 | `ortWasmPaths` | Deprecated, ignored: ONNX Runtime is no longer used (since 0.4.0). |
-| `files` | Other URLs for some model files (copies of the same files, e.g. on your own server), by name: see `MODEL_FILES`. |
+| `modelBase` | Where the [model pack](#the-model-pack) is: the URL of a folder holding a copy of its parts, e.g. on your own server (relative URLs are taken from the page). Default: `MODEL_BASE`. `null`: no pack, the models' own files are downloaded (twice the size). |
+| `files` | Other URLs for some of the models' own files (copies of the same files, e.g. on your own server), by name: see `MODEL_FILES`. They are what is downloaded where the pack cannot be had; and a file given a URL here is read from it rather than from the default pack (give `modelBase` too, for a pack of your own first). |
 | `cacheName` | Cache API bucket for the downloads (default `CACHE_NAME`); `null` downloads every time. |
 
 - **`synthesize(text, { voice?, signal?, onAudio?, onEstimate?, realtime? }): Promise<{ audio, sampleRate, stats }>`** — speech for `text`, read the way VieNeu-TTS's server reads it: split into chunks of up to 256 characters at sentence (then clause) boundaries, normalized, phonemized, and joined with VieNeu's pauses. `audio` is a mono `Float32Array` at 48 kHz. `onAudio(piece)` gets it piece by piece (~0.8 s each, in order) as it is generated; the pieces joined are `audio`. `onEstimate({ seconds, maxSeconds })` comes first: the speech's likely length (by its syllables; voices take 0.85–1.35× of it) and its longest (the chunks' frame caps). Aborting `signal` rejects with an `AbortError` and stops the model at the next frame (every 80 ms of audio). `realtime: true` (or a number of seconds, default 2) generates in step with the playback, never further ahead of it than that: see [Battery](#battery); the promise then resolves about when the speech would end playing, and the estimate carries the `lead`. `stats` says where the time went (`SpeechStats`: total, of which `idleMs` waiting for the playback, first audio, frames, and each stage), to compare devices or tune `threads`. Loads the model first if needed.
@@ -123,7 +124,7 @@ With `realtime` the same sentences took between as much and 15% less from one ru
 
 - **`listVoices(): Promise<VoiceInfo[]>`** — the 25 preset voices (`{ name, description, gender, region }`), featured ones first. `DEFAULT_VOICE` is `'Hải Đăng'`, VieNeu's default.
 - **`isSupported()`**, **`supportIssue()`** — whether this browser can run the model; the reason if not: `'missing-api'` (no Web Workers or WebAssembly SIMD) or `'too-small'` (the browser reports under 2 GB of memory). Since 0.4.0, pages that are not cross-origin isolated are no longer turned away (`'not-isolated'` is not returned any more), nor devices with few cores. **`hasWasmSimd()`** — the SIMD check alone.
-- **`MODEL_FILES`**, **`DOWNLOAD_SIZE`**, **`CACHE_NAME`**, **`clearCache()`** — the files downloaded (pinned revisions), their total size, and where they are kept.
+- **`MODEL_BASE`**, **`PACK_FILES`**, **`DOWNLOAD_SIZE`** — where the model pack is, its parts (`{ url, file, size, rawSize, group }` each) and their total size: the download. **`MODEL_FILES`** — the models' own files (pinned revisions), which the pack is made from and which are downloaded where it cannot be had. **`CACHE_NAME`**, **`clearCache()`** — where the downloads are kept.
 - **`StreamPlayer`** — plays a sentence while it is generated (see [Usage](#usage)): `unlock()` (on a user gesture), `start(estimate?)`, `expect(estimate)`, `push(piece)`, `end()`, `stop()`. Options: `context` (an `AudioContext` of yours), `minLead` (seconds held at least, 0.15), `onBuffering(holding)`, `suspendAfter` (seconds of silence after which its context is suspended until the next piece: 2 for a context of its own, `false` for one of yours).
 - **`toWav(audio, sampleRate): Blob`**, **`toInt16(audio)`** — helpers to play or store the audio.
 
@@ -164,7 +165,27 @@ Steps 1–4 are checked against VieNeu-TTS's own Python on the same inputs (`tes
 
 Not ported: the server's audio watermark, and its retry when a chunk "babbles" past its expected length (VieNeu's own streaming path does not have that either).
 
-The files, downloaded the first time and kept in the Cache API (all pinned, ~272 MB):
+## The model pack
+
+The models' own files are 272 MB, and their hosts send them as they are. The library downloads a **pack** of them instead (`src/pack.ts`): 135 MB in 10 parts of at most 19 MB, each a gzip stream that the browser inflates itself as it arrives (`DecompressionStream`; no decoder is shipped). The model computes with the same numbers:
+
+| | Own files | In the pack | What changes |
+| --- | --- | --- | --- |
+| sea-g2p dictionary | 63 MB | 6.5 MB | Its words and phonemes front-coded, its offsets and ids derived again, its Thai and Indonesian tables left out (the Vietnamese pipeline never reads them: `src/seap.ts`). The dictionary rebuilt in the browser is the published one without those tables, byte for byte; it also takes 13 MB less memory. |
+| Embedding tables and speaker projection | 52 MB | 12.2 MB | The audio table comes as the int8 rows the library made of it anyway (`src/model.ts`). Bit for bit what was computed before. |
+| Backbone (int8) | 105 MB | 81.8 MB | Nothing: gzip alone. |
+| Acoustic decoder (int8) | 7 MB | 5.6 MB | Nothing. |
+| Audio codec (fp32) | 45 MB | 28.5 MB | Its large weights are rounded to 16 bits of mantissa (a part in 131,072) and stored a byte plane at a time. The audio of the same codes differs by 100 dB under the signal: less than 16-bit audio can hold. |
+
+All of it checked in `test/pack.test.ts` and `test/seap.test.ts` (with the files of `npm run test-data`): the weights read from the pack against those read from the ONNX graphs, the phonemes and the normalized text of 12,000 texts against the published dictionary's, the codec's audio against the unrounded codec's.
+
+- **Where the pack cannot be had**, the models' own files are downloaded instead, as earlier versions did, and a warning in the console says why: its host does not answer (within 20 s), or answers with an error or with something that is not the pack. (Every browser that can run the model can inflate it.) A download that breaks on the way is an error: `load()` rejects, and calling it again goes on from what the cache has.
+- **A browser that has the models' own files in its cache** from an earlier version goes on reading them: nothing is downloaded again.
+- **In the cache** the parts are kept inflated (188 MB, where the models' own files took 272 MB): later loads have nothing to inflate.
+- **Two parts download at a time**, the one being read and the next, and from the start the host is asked for the headers of the parts after them, four at a time (`src/loader.ts`). GitHub Pages' edge fetches a file whole from its origin before it sends any of it, if nobody near asked for the file in the last 10 minutes, which is nearly every first load: 1.5 s for each part in its turn, and 12 to 27 s for a first load on a 300 Mbit/s line (the models' own files, twice the bytes, came in 8 to 16 s). Asked ahead, it has each part ready when its turn comes: the same first load takes 5 s.
+- **A copy of your own:** `npm run pack` makes the pack in `model/` from the models' own files, and lists its parts in `src/assets/pack.json`, which the library is built with. A part's name carries a hash of its bytes, so a changed part is another file (another Node or processor may deflate the same content to other bytes: other names, and a list that changes with them). Put the folder on any static host (one that allows cross-origin reads, if it is not the page's own), with the `NOTICE.txt` and `LICENSE.txt` made beside the parts (the models' license asks for them), and give its URL as `modelBase`; `node scripts/pack-model.mjs --check https://your.host/model/` tells whether what is hosted there is what the library expects, and what the sources give. `npm run pack -- --codec-bits 23` keeps the codec's weights whole (37.8 MB rather than 28.5).
+
+The models' own files, all pinned (`MODEL_FILES`):
 
 | | Size | From |
 | --- | --- | --- |
@@ -179,15 +200,17 @@ The files, downloaded the first time and kept in the Cache API (all pinned, ~272
 ```bash
 npm install
 npm test               # unit tests; the comparisons with VieNeu need the data below
-npm run test-data      # downloads the dictionary, heads and backbone (223 MB) into .test-data/
+npm run test-data      # downloads the models' own files (273 MB) into .test-data/
+npm run pack           # makes the model pack from them: model/ (135 MB) and src/assets/pack.json
 npm run demo           # demo page at http://localhost:5173, benchmark (and battery test) at /bench.html
-npm run demo:build     # the same as static files in demo/dist (what GitHub Pages serves)
+npm run demo:build     # the same as static files in demo/dist, with the pack of model/ (what GitHub Pages serves)
 npm run build          # dist/
 ```
 
+- `scripts/pack-model.mjs` — makes the model pack, or checks a hosted copy of it (`--check`): see [The model pack](#the-model-pack).
 - `scripts/sea-g2p-wasm/` — rebuilds `src/g2p/` from sea-g2p's sources (Rust, wasm-pack).
 - `scripts/make-fixtures.py`, `scripts/make-model-fixtures.py` — regenerate `test/fixtures/` from a VieNeu-TTS checkout.
 
 ## License
 
-Apache-2.0. Ports VieNeu-TTS and includes sea-g2p (both Apache-2.0); the model and codec it downloads are Apache-2.0 too. See [NOTICE](NOTICE).
+Apache-2.0. Ports VieNeu-TTS and includes sea-g2p (both Apache-2.0); the model, the codec and the dictionary it downloads are Apache-2.0 too, and so is the pack made of them. See [NOTICE](NOTICE).

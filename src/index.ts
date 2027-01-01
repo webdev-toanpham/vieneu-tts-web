@@ -5,7 +5,7 @@ import { CACHE_NAME } from './files';
 export { VieneuTTS, type VieneuOptions, type SynthesizeOptions, type Speech, type SpeechEstimate } from './tts';
 export { DEFAULT_VOICE, listVoices, type VoiceInfo } from './voices';
 export { hasWasmSimd, isSupported, supportIssue, type SupportIssue } from './support';
-export { CACHE_NAME, DOWNLOAD_SIZE, MODEL_FILES, type ModelFile, type ModelFileName } from './files';
+export { CACHE_NAME, DOWNLOAD_SIZE, MODEL_BASE, MODEL_FILES, PACK_FILES, type ModelFile, type ModelFileName, type PackFile } from './files';
 export type { OrtWasmPaths, SpeechStats } from './protocol';
 export type { Int8Kernel } from './simd';
 export { toInt16, toWav } from './wav';

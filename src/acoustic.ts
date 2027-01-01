@@ -16,6 +16,59 @@ import { SimdArena, int8KernelFor } from './simd';
 
 export { quantize } from './layers';
 
+/** The acoustic decoder's weights: from its ONNX graph (acousticWeights) or from the model pack (pack.ts). */
+export interface AcousticWeights {
+  qkv: Int8Weights;
+  o: Int8Weights;
+  gate: Int8Weights;
+  up: Int8Weights;
+  down: Int8Weights;
+  /** The position embedding: 17 slots of H. */
+  positions: Float32Array;
+  norm1: Float32Array;
+  qNorm: Float32Array;
+  kNorm: Float32Array;
+  norm2: Float32Array;
+  finalNorm: Float32Array;
+}
+
+/** The weights of vieneu_acoustic_cached.onnx (its bytes); the int8 matrices are views of it. */
+export function acousticWeights(model: Uint8Array): AcousticWeights {
+  const tensors = readTensors(model);
+  const nodes = readNodes(model);
+  const get = (name: string) => {
+    const t = tensors.get(name);
+    if (!t) throw new Error(`acoustic: ${name} missing`);
+    return t;
+  };
+  // The int8 MatMuls, by the module their output belongs to.
+  const weightOf = (module: string): Int8Weights => {
+    const node = nodes.find((n) => n.op === 'MatMulInteger' && n.outputs[0].includes(`/${module}/`));
+    if (!node) throw new Error(`acoustic: no ${module} MatMul`);
+    const w = get(node.inputs[1]);
+    if (int8s(get(node.inputs[3])).some((z) => z !== 0)) throw new Error(`acoustic: ${module} has a zero point`);
+    return { w: int8s(w), k: w.dims[0], n: w.dims[1], scale: floats(get(node.inputs[1].replace(/_quantized$/, '_scale'))) };
+  };
+  const o = weightOf('o_proj');
+  // The position embedding: the Constant of [slots, H] that a Gather reads.
+  const gathered = new Set(nodes.filter((n) => n.op === 'Gather').map((n) => n.inputs[0]));
+  const posName = [...tensors].find(([name, t]) => gathered.has(name) && t.dims.length === 2 && t.dims[1] === o.n)?.[0];
+  if (!posName) throw new Error('acoustic: no position embedding');
+  return {
+    qkv: weightOf('qkv'),
+    o,
+    gate: weightOf('ff_gate'),
+    up: weightOf('ff_up'),
+    down: weightOf('ff_down'),
+    positions: floats(get(posName)),
+    norm1: floats(get('c.layers.0.norm1.weight')),
+    qNorm: floats(get('c.layers.0.attn.q_norm.weight')),
+    kNorm: floats(get('c.layers.0.attn.k_norm.weight')),
+    norm2: floats(get('c.layers.0.norm2.weight')),
+    finalNorm: floats(get('c.final_norm.weight')),
+  };
+}
+
 export class AcousticDecoder {
   private readonly H: number;
   private readonly D: number;
@@ -62,32 +115,13 @@ export class AcousticDecoder {
 
   /** The decoder of vieneu_acoustic_cached.onnx (its bytes). */
   static load(model: Uint8Array, heads: number): AcousticDecoder {
-    const tensors = readTensors(model);
-    const nodes = readNodes(model);
-    const get = (name: string) => {
-      const t = tensors.get(name);
-      if (!t) throw new Error(`acoustic: ${name} missing`);
-      return t;
-    };
-    // The int8 MatMuls, by the module their output belongs to.
-    const weightOf = (module: string): Int8Weights => {
-      const node = nodes.find((n) => n.op === 'MatMulInteger' && n.outputs[0].includes(`/${module}/`));
-      if (!node) throw new Error(`acoustic: no ${module} MatMul`);
-      const w = get(node.inputs[1]);
-      if (int8s(get(node.inputs[3])).some((z) => z !== 0)) throw new Error(`acoustic: ${module} has a zero point`);
-      return { w: int8s(w), k: w.dims[0], n: w.dims[1], scale: floats(get(node.inputs[1].replace(/_quantized$/, '_scale'))) };
-    };
-    const qkv = weightOf('qkv');
-    const o = weightOf('o_proj');
-    const gate = weightOf('ff_gate');
-    const up = weightOf('ff_up');
-    const down = weightOf('ff_down');
-    const H = o.n;
-    // The position embedding: the Constant of [slots, H] that a Gather reads.
-    const gathered = new Set(nodes.filter((n) => n.op === 'Gather').map((n) => n.inputs[0]));
-    const posName = [...tensors].find(([name, t]) => gathered.has(name) && t.dims.length === 2 && t.dims[1] === H)?.[0];
-    if (!posName) throw new Error('acoustic: no position embedding');
+    return AcousticDecoder.from(acousticWeights(model), heads);
+  }
 
+  /** The decoder of `weights`, which it copies (packed for its kernel): they can go after. */
+  static from(weights: AcousticWeights, heads: number): AcousticDecoder {
+    const { qkv, o, gate, up, down } = weights;
+    const H = o.n;
     const ff = gate.n;
     const scales = 2 * (qkv.n + o.n + 2 * ff + down.n); // and the column sums (the byte kernels)
     const scratch = 2 * H + 2 * H + 6 * H + 2 * H + 4 * ff + 2 * ff;
@@ -98,14 +132,8 @@ export class AcousticDecoder {
     });
     return new AcousticDecoder(
       arena,
-      floats(get(posName)),
-      {
-        n1: floats(get('c.layers.0.norm1.weight')),
-        q: floats(get('c.layers.0.attn.q_norm.weight')),
-        k: floats(get('c.layers.0.attn.k_norm.weight')),
-        n2: floats(get('c.layers.0.norm2.weight')),
-        final: floats(get('c.final_norm.weight')),
-      },
+      weights.positions.slice(),
+      { n1: weights.norm1.slice(), q: weights.qNorm.slice(), k: weights.kNorm.slice(), n2: weights.norm2.slice(), final: weights.finalNorm.slice() },
       packLinear(arena, [qkv]),
       packLinear(arena, [o]),
       packLinear(arena, [gate, up]),

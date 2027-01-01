@@ -34,7 +34,7 @@ self.onmessage = (e: MessageEvent<PrefillRequest>) => {
   if (msg.type === 'init') {
     useInt8Kernel(msg.kernel);
     void (async () => {
-      const b = BackboneDecoder.load(new Uint8Array(msg.graph), new Uint8Array(msg.data), { ...msg.shape, shared: isolated() && msg.threads > 1 });
+      const b = BackboneDecoder.from(msg.weights, { ...msg.shape, shared: isolated() && msg.threads > 1 });
       await prefillThreads(b, msg.threads, () => new Worker(new URL('./helper.ts', import.meta.url), { type: 'module' }));
       backbone = b;
     })().then(

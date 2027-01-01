@@ -1,0 +1,87 @@
+{
+  "format": 1,
+  "codecBits": 16,
+  "partBytes": 19000000,
+  "files": {
+    "dictionary": {
+      "group": "dictionary",
+      "file": "dictionary-0b458a652a.bin",
+      "size": 6478504,
+      "rawSize": 17508688,
+      "tensors": 8,
+      "sha256": "eb0ce419c742039540d42edd127c5fb24bf970acf30515ae8cc8ec95374dda74"
+    },
+    "heads": {
+      "group": "heads",
+      "file": "heads-c0c17834c9.bin",
+      "size": 12204289,
+      "rawSize": 14534919,
+      "tensors": 8,
+      "sha256": "c80a6921ce485639723400e502d5cfbab22f19497fe8452c4da7a19c5361d36d"
+    },
+    "backbone1": {
+      "group": "backbone",
+      "file": "backbone1-4a212c0a59.bin",
+      "size": 18567054,
+      "rawSize": 23722361,
+      "tensors": 54,
+      "sha256": "93cd1fe072227ab2cf1ddee2e9baa5a1f3b862f9f6d192958b42c38b7ae8b80b"
+    },
+    "backbone2": {
+      "group": "backbone",
+      "file": "backbone2-f0612d4b6a.bin",
+      "size": 18594124,
+      "rawSize": 23709903,
+      "tensors": 52,
+      "sha256": "bb2d6b4c9c65469c4688631c77f7019f19d2500b88cd23fff355ea31c017c255"
+    },
+    "backbone3": {
+      "group": "backbone",
+      "file": "backbone3-0f8369497e.bin",
+      "size": 18586911,
+      "rawSize": 23709899,
+      "tensors": 52,
+      "sha256": "7a3f5314a3a18df83a86c7f2ce667911f4454eae3dd20ce518d4195f8afc16db"
+    },
+    "backbone4": {
+      "group": "backbone",
+      "file": "backbone4-2667ca0b43.bin",
+      "size": 17412157,
+      "rawSize": 22131038,
+      "tensors": 40,
+      "sha256": "ad29df42b9c83e6010245d0f9c8dcb268b0d5362ed57c2ce0efbdc8446b45f8c"
+    },
+    "backbone5": {
+      "group": "backbone",
+      "file": "backbone5-9f33d9d067.bin",
+      "size": 8652987,
+      "rawSize": 11056336,
+      "tensors": 20,
+      "sha256": "a847e2492acce693c34c3bfe1e70d3e54b7f4b0c7e50ea2a9a3feaa9facd40e3"
+    },
+    "acoustic": {
+      "group": "acoustic",
+      "file": "acoustic-d6685bb266.bin",
+      "size": 5584295,
+      "rawSize": 7172273,
+      "tensors": 16,
+      "sha256": "7cabf5b836509d3e9cb6b1fae6da1d2098879bb05706fa727845f3803cc0eb12"
+    },
+    "codec1": {
+      "group": "codec",
+      "file": "codec1-fae3e015de.bin",
+      "size": 18663145,
+      "rawSize": 28860950,
+      "tensors": 134,
+      "sha256": "305c3ac3fc8f7b31f4ea5930bc0e8719b6ba4b7ef69fafa6580e07a2318ad7fb"
+    },
+    "codec2": {
+      "group": "codec",
+      "file": "codec2-c075b478b0.bin",
+      "size": 9874870,
+      "rawSize": 15345574,
+      "tensors": 44,
+      "sha256": "bb80fd2628422200d08c55a4945cfa56aef779d420087453a86ec674f0f26b51"
+    }
+  }
+}

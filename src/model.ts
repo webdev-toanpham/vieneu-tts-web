@@ -143,6 +143,35 @@ export class EmbeddingRows {
     return new EmbeddingRows(H, null, q, scales, sums);
   }
 
+  /**
+   * Rows already quantized as int8() quantizes them (`q`, and each row's `scales`: the model
+   * pack holds the audio table this way, pack.ts), copied into arrays from the allocators.
+   * With `alloc32`, each row's sum too.
+   */
+  static quantized(
+    q: Int8Array,
+    scales: Float32Array,
+    H: number,
+    alloc8: (n: number) => Int8Array = (n) => new Int8Array(n),
+    alloc: (n: number) => Float32Array = (n) => new Float32Array(n),
+    alloc32?: (n: number) => Int32Array,
+  ): EmbeddingRows {
+    const rows = scales.length;
+    if (q.length !== rows * H) throw new Error('heads: int8 rows and scales differ in number');
+    const int8 = alloc8(q.length);
+    int8.set(q);
+    const s = alloc(rows);
+    s.set(scales);
+    const sums = alloc32?.(rows) ?? null;
+    if (sums)
+      for (let r = 0; r < rows; r++) {
+        let sum = 0;
+        for (let i = r * H; i < (r + 1) * H; i++) sum += q[i];
+        sums[r] = sum;
+      }
+    return new EmbeddingRows(H, null, int8, s, sums);
+  }
+
   /** out[off…] += row r */
   add(r: number, out: Float32Array, off: number): void {
     const { H } = this;
@@ -195,9 +224,14 @@ export function headsFromNpz(
   const audio = arrays.get('audio_emb');
   if (!audio) throw new Error('heads: audio_emb missing');
   const H = audio.shape[audio.shape.length - 1];
+  return headsOf(get, alloc8 ? EmbeddingRows.int8(audio.data, H, alloc8, alloc, alloc32) : EmbeddingRows.float(get('audio_emb'), H));
+}
+
+/** The heads from the audio table and the other arrays, each by its name in vieneu_v3_heads.npz. */
+export function headsOf(get: (name: string) => Float32Array, audioEmb: EmbeddingRows): Heads {
   return {
     textEmb: get('text_emb'),
-    audioEmb: alloc8 ? EmbeddingRows.int8(audio.data, H, alloc8, alloc, alloc32) : EmbeddingRows.float(get('audio_emb'), H),
+    audioEmb,
     xvecW: get('xvec_w'),
     xvecB: get('xvec_b'),
     lnW: get('xvec_ln_w'),

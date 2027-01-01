@@ -17,6 +17,8 @@ export interface WorkerConfig {
   relaxedSimd?: boolean;
   /** This int8 kernel rather than the fastest (if it runs here), to compare speeds. */
   int8Kernel?: Int8Kernel;
+  /** Where the model pack is; null: the models' own files only; absent: the default place. */
+  modelBase?: string | null;
   files?: Partial<Record<ModelFileName, string>>;
   /** null: no caching. */
   cacheName: string | null;
